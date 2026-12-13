@@ -220,6 +220,18 @@ describe("turno browser do", () => {
     expect(j).toMatchObject({ ok: false, error: expect.stringMatching(/^Ref e99 not found/) });
   });
 
+  it("fails a read a server from before browser_read's text answers with a snapshot, and says to restart it", async () => {
+    await daemon(block("school", "", { FAKE_OLD_READ: "1" }));
+    await run(["do", "school", "open", "https://example.com/"]);
+    const r = await run(["do", "school", "read"]);
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toMatch(/^error: the server of school is from an older turno-browser: .* Restart it$/);
+    const j = JSON.parse((await run(["do", "school", "read", "--json"])).out);
+    expect(j).toMatchObject({ ok: false, tool: "browser_read", page: null, result: null });
+    expect(eventLines().filter((l) => l.startsWith("call browser_evaluate"))).toEqual([]);
+  });
+
   it("relays the server's refusal, as read mode refuses a screenshot", async () => {
     await daemon(block("school", "", { FAKE_REFUSE: "browser_take_screenshot" }));
     const r = await run(["do", "school", "screenshot"]);
@@ -248,6 +260,8 @@ describe("turno browser do", () => {
     await run(["do", "school", "type", "e4", "-"]);
     const r = await run(["do", "school", "read"]);
     expect(r.out).toBe("Hello from https://example.com/\n\ntyped: from stdin");
+    // The text browser_read reads: no script of the agent runs in the page.
+    expect(JSON.parse((await run(["do", "school", "read", "--json"])).out)).toMatchObject({ tool: "browser_read" });
     const cut = await run(["do", "school", "read", "--max-chars", "5"]);
     expect(cut.out).toBe("Hello");
     expect(cut.err).toMatch(/text cut at 5 of \d+ characters/);

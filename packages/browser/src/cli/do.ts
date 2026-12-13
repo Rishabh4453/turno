@@ -20,6 +20,7 @@ import {
   str,
 } from "turno-core/cli";
 import { HUMANIZE_LEVELS } from "../humanize.js";
+import { TEXT_REFUSED_ON_CAMOUFOX } from "../read-tool.js";
 import type { Ctx } from "./context.js";
 
 /**
@@ -148,8 +149,12 @@ interface Action {
   build(pos: string[], p: Parsed, stdin: () => Promise<string>): Call | Promise<Call>;
 }
 
-/** `read`: the visible text of the page, or of one element. Works in read mode too (no layout: textContent). */
-const READ_FUNCTION =
+/**
+ * `read` on the Camoufox engine, which refuses browser_read's text: the visible text of the page,
+ * or of one element, read with `browser_evaluate` (a script of the agent). The same function as
+ * browser_read's text (`read-tool.ts`). Works in read mode too (no layout: textContent).
+ */
+export const READ_FUNCTION =
   "(element) => { const node = element || document.body || document.documentElement; if (!node) return ''; const text = typeof node.innerText === 'string' ? node.innerText : node.textContent; return String(text || '').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim(); }";
 
 const DEFAULT_MAX_CHARS = 20_000;
@@ -201,10 +206,9 @@ const ACTIONS: Record<string, Action> = {
     min: 0,
     max: 1,
     shape: "read",
-    build: ([ref]) => ({
-      tool: "browser_evaluate",
-      args: { function: READ_FUNCTION, ...(ref ? { target: ref } : {}) },
-    }),
+    // turno reads the text itself (browser_read's text): no script of the agent runs in the page.
+    // Camoufox refuses it, and the call goes to browser_evaluate with READ_FUNCTION instead.
+    build: ([ref]) => ({ tool: "browser_read", args: { text: true, ...(ref ? { target: ref } : {}) } }),
   },
   find: {
     synopsis: "<text>",
@@ -404,7 +408,7 @@ function errorText(parts: Map<string, string>, whole: string): string {
 
 /** A next step for the errors a first `do` meets most: a ref from an old snapshot, or text where a ref goes. */
 export function errorHint(error: string, browser: string, id: string): string | undefined {
-  if (/^Ref \S+ not found/.test(error))
+  if (/^Ref \S+ not found/.test(error) || /^No element on the page has the ref /.test(error))
     return `refs change with the page: \`${browser} do ${id} snapshot\` prints the current ones`;
   if (/does not match any elements/.test(error))
     return `pass a ref from \`${browser} do ${id} snapshot\` (like e12), or find one by its text with \`${browser} do ${id} find "<text>"\``;
@@ -428,6 +432,10 @@ function notesOf(parts: Map<string, string>): string[] {
       );
   }
   return out;
+}
+
+function contentOf(result: ToolResult): ContentItem[] {
+  return (Array.isArray(result.content) ? result.content : []) as ContentItem[];
 }
 
 function textOf(content: ContentItem[]): string {
@@ -685,15 +693,33 @@ export async function browserDo(c: Ctx, args: string[], io: Io): Promise<number>
   const cl = call!;
   const timeout = timeoutS * 1000;
   return await t.session(async (s) => {
-    const result = await s.call(cl.tool, { ...cl.args, ...meta }, timeout);
+    let tool = cl.tool;
+    let result = await s.call(tool, { ...cl.args, ...meta }, timeout);
+    if (action === "read" && result.isError === true && textOf(contentOf(result)).includes(TEXT_REFUSED_ON_CAMOUFOX)) {
+      // Camoufox has no isolated world for browser_read's text: read with browser_evaluate, which
+      // counts as a script of the agent, so the next browser_login there is refused.
+      tool = "browser_evaluate";
+      const target = cl.args.target;
+      result = await s.call(tool, { function: READ_FUNCTION, ...(target ? { target } : {}), ...meta }, timeout);
+    }
     const closing = action === "close" && result.isError !== true;
     if (closing) await s.end();
-    const content = (Array.isArray(result.content) ? result.content : []) as ContentItem[];
+    const content = contentOf(result);
     const r = render(act!.shape, content, result.isError === true, {
       maxChars,
       out: str(p, "out"),
       identity: id,
     });
+    if (action === "read" && tool === "browser_read" && r.ok && !sections(textOf(content)).has("Result")) {
+      // A server older than browser_read's text ignores `text` and answers with a snapshot.
+      r.ok = false;
+      r.page = null;
+      r.result = null;
+      r.error =
+        head.server === "background"
+          ? `the background server of ${id} is from an older turno-browser: it answered browser_read with a snapshot, not the page's text. Restart it with \`${b} background stop ${id}\`; the next command starts the current one`
+          : `the server of ${id} is from an older turno-browser: it answered browser_read with a snapshot, not the page's text. Restart it`;
+    }
     if (r.ok && bool(p, "snapshot") && act!.shape === "page" && !closing) {
       const snap = await s.call("browser_snapshot", {}, timeout).catch(() => undefined);
       const sc = (Array.isArray(snap?.content) ? snap.content : []) as ContentItem[];
@@ -706,7 +732,7 @@ export async function browserDo(c: Ctx, args: string[], io: Io): Promise<number>
         ...head,
         session: t.info(s.resumed),
         action,
-        tool: cl.tool,
+        tool,
         ok: r.ok,
         page: r.page,
         result: r.result,
