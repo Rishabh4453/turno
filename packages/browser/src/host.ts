@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { readFileSync, realpathSync, rmSync } from "node:fs";
@@ -111,6 +112,7 @@ import { NavigationGuard } from "./policy-guard.js";
 import { FlowRecorder, type PendingStep } from "./recorder.js";
 import { Recording, tracesTmpDir } from "./recordings.js";
 import { Redactor, redactStream, SCRIPT_TOOLS, VaultGuard } from "./redact.js";
+import { AgentCode, type ScriptCall, codeUrlRefusal } from "./agent-code.js";
 import { UrlMask } from "./url-mask.js";
 import { StorageGuard } from "./storage-guard.js";
 import { type SystemProxy, systemProxy } from "./system-proxy.js";
@@ -186,6 +188,8 @@ import {
   type ServerBackendFactory,
   type ToolResult,
   type ToolSchemaJson,
+  type UpstreamContext,
+  type UpstreamTab,
   type UpstreamTool,
   type ZodObject,
   backendContext,
@@ -292,6 +296,110 @@ type Progress = (elapsedMs: number, message: string) => void;
 
 /** Why a script tool may not run, or why its result may not leave (`scriptRisk`). */
 type ScriptRisk = "vault-code" | "unconfirmed" | "held" | "nearby" | "unreadable";
+
+/**
+ * The page a call decided on: the page a script tool was checked on, or the page a replay step
+ * holds before it types a sensitive or secret-store value. The call acts there and nowhere else:
+ * while it runs (`pinned.run`), upstream's tab tools take that page instead of the tab current by
+ * then (`pinTabs`), and the call is refused, before it acts, once that page closed or showed
+ * another document (`pinRefusal`).
+ */
+interface PagePin {
+  page: Page;
+  /** What acts there, for the refusal: a tool's name, or a replay step. */
+  what: string;
+  /** Since the check: "closed", or "showed another document". */
+  moved?: string;
+  /** Released once the call is over: work it started that outlives it is not pinned. */
+  active: boolean;
+  release(): void;
+}
+
+const pinned = new AsyncLocalStorage<PagePin>();
+
+/** Pins `page` for `what`, from now on (`PagePin`). */
+function pinPage(page: Page, what: string): PagePin {
+  const main = page.mainFrame();
+  const pin: PagePin = { page, what, active: true, release: () => {} };
+  const navigated = (frame: Frame) => {
+    if (frame === main) pin.moved ??= "showed another document";
+  };
+  const closed = () => {
+    pin.moved = "closed";
+  };
+  page.on("framenavigated", navigated);
+  page.once("close", closed);
+  if (page.isClosed()) pin.moved = "closed";
+  pin.release = () => {
+    pin.active = false;
+    page.off("framenavigated", navigated);
+    page.off("close", closed);
+  };
+  return pin;
+}
+
+/** Why a pinned call does not act now: its page closed or showed another document since. */
+function pinRefusal(pin: PagePin): string | undefined {
+  if (!pin.moved) return undefined;
+  return `${pin.what} did not go ahead: the page it was checked on ${pin.moved} before it could act there, and it acts on no other tab. Nothing was done; check the page and call it again.`;
+}
+
+/** Contexts whose tab lookups honor the pin of the call that runs (`pinTabs`). */
+const pinnable = new WeakSet<UpstreamContext>();
+
+/**
+ * Upstream's tab tools take the tab they act on with `ensureTab` as they start, and the result's
+ * snapshot reads `currentTabOrDie`: in a pinned call both give the pinned page's tab, and
+ * `ensureTab` throws when that page closed or showed another document since the check, so the
+ * call fails without acting. Outside a pinned call they are upstream's own.
+ */
+function pinTabs(ctx: UpstreamContext | undefined): void {
+  if (!ctx || pinnable.has(ctx)) return;
+  pinnable.add(ctx);
+  const own = ctx as unknown as { ensureTab(): Promise<UpstreamTab>; currentTabOrDie(): UpstreamTab };
+  const ensureTab = own.ensureTab.bind(ctx);
+  const currentTabOrDie = own.currentTabOrDie.bind(ctx);
+  const tabOf = (pin: PagePin) => ctx.tabs().find((tab) => tab.page === pin.page);
+  own.ensureTab = async () => {
+    const pin = pinned.getStore();
+    if (!pin?.active) return await ensureTab();
+    await ctx.ensureBrowserContext();
+    const tab = tabOf(pin);
+    if (!tab) pin.moved = "closed";
+    const why = pinRefusal(pin);
+    if (why || !tab) throw new Error(why);
+    return tab;
+  };
+  own.currentTabOrDie = () => {
+    const pin = pinned.getStore();
+    return (pin?.active ? tabOf(pin) : undefined) ?? currentTabOrDie();
+  };
+}
+
+/** Runs `act` pinned to `pin`'s page, on the tabs of `backend`. */
+function onPinned<T>(pin: PagePin | undefined, backend: BrowserBackendInstance, act: () => Promise<T>): Promise<T> {
+  if (!pin) return act();
+  pinTabs(backendContext(backend));
+  return pinned.run(pin, act);
+}
+
+/** The pin of the call that runs, while it is active. */
+function activePin(): PagePin | undefined {
+  const pin = pinned.getStore();
+  return pin?.active ? pin : undefined;
+}
+
+/**
+ * The script calls of the tool call that runs: the call watchdog marks them answered when it
+ * answers that call, so a tab the agent moves to afterwards is not counted as theirs.
+ */
+const answeredCalls = new AsyncLocalStorage<Set<ScriptCall>>();
+
+/** A tool call's script tool, once let run (`refuseScript`): the page it runs on, and its call. */
+interface ScriptScope {
+  pin?: PagePin;
+  calls: ScriptCall[];
+}
 
 /** Upstream joins the text parts of a result into one (`mergeTextParts`). */
 export function mergeTextParts(result: ToolResult): ToolResult {
@@ -722,6 +830,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       tuning: TuningFlags;
       redactor: Redactor;
       guard: VaultGuard;
+      /** What the agent's scripts and routes may have left in the browser (`agent-code.ts`). */
+      agentCode: AgentCode;
       /** Session cookie and token values, masked in every result (`storage-guard.ts`). */
       storage: StorageGuard;
       vaultStore?: SecretStore;
@@ -1011,6 +1121,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       };
       for (const page of launched.context.pages()) mask(page);
       launched.context.on("page", mask);
+      this.host.agentCode.userBrowser = launched.userBrowser === true;
+      this.host.agentCode.watch(launched.context);
       try {
         await backend.initialize(clientInfo);
         this.hookUpstream(backend, launched.context, launched.engine);
@@ -1319,13 +1431,16 @@ class SessionBackend extends EventEmitter implements ServerBackend {
         if (shows(page)) wake?.();
       })
       .catch(() => {});
+    // The call's script calls: once the watchdog answers, the agent moves on without them.
+    const scriptCalls = new Set<ScriptCall>();
     const answered = await watchCall(
-      this.callUnwatched(name, args, signal, session, sample, client, progress),
+      answeredCalls.run(scriptCalls, () => this.callUnwatched(name, args, signal, session, sample, client, progress)),
       limit,
       // The person has the browser: the call waits for them by design.
       () => this.watch.paused || this.steps.running !== undefined,
-      async (reason) =>
-        this.host.redactor.result(
+      async (reason) => {
+        for (const call of scriptCalls) call.answered();
+        return this.host.redactor.result(
           errorResult(
             // A tab call is held by the tab it is on now (a new one), never by a dialog it left.
             await this.stuck(
@@ -1337,7 +1452,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
             ),
             json,
           ),
-        ),
+        );
+      },
       // Answering the dialog may take a while (a navigation it lets go on); waiting tools wait.
       // browser_tabs new waits on no dialog of the tab it began on: it opens a tab apart from it,
       // and moves the session there only once that tab's page exists, so the tab the session is
@@ -1592,6 +1708,9 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     // A tool of a capability left out (in attach mode, the ones that act on the whole browser).
     const off = this.host.offTools.get(name);
     if (off) return off;
+    // A URL that runs code is no navigation; a data: document only with a policy (`agent-code.ts`).
+    const code = codeUrlRefusal(name, args, disabledTools(policy).has("browser_evaluate"));
+    if (code) return code;
     if (!policy || !identity) return undefined;
     return policyRefusal({ id: identity.id, policy, cwd: this.info().cwd, env: identity.env }, name, args);
   }
@@ -1851,10 +1970,14 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     args: Record<string, unknown>,
     page: Page | undefined,
     options: { fromSecretStore?: boolean },
+    session: string,
   ): Promise<string | undefined> {
     if (!page) return undefined;
     if (name === "browser_click") return await this.refuseLastClick(args, page);
-    if (options.fromSecretStore || !TYPING_TOOLS.has(name)) return undefined;
+    // A flow's value from the secret store goes nowhere code of the agent may reach, as browser_login's.
+    if (options.fromSecretStore)
+      return await this.host.agentCode.refusal(page, `${name} with a value from the secret store`, session);
+    if (!TYPING_TOOLS.has(name)) return undefined;
     const kind = await typesIntoSensitive(page, name, args).catch(() => undefined);
     return kind ? sensitiveRefusal(name, kind) : undefined;
   }
@@ -2190,8 +2313,9 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     }
     const recorder = this.recorderFor(session);
     const secretHook = this.secretHook(recording);
+    const script: ScriptScope = { calls: [] };
     try {
-      const scriptRefused = scriptView ? await this.refuseScript(name, scriptView.backend) : undefined;
+      const scriptRefused = scriptView ? await this.refuseScript(name, scriptView.backend, script, signal) : undefined;
       if (scriptRefused) return errorResult(scriptRefused, json);
       await recording?.beforeCall();
       const context = {
@@ -2202,7 +2326,24 @@ class SessionBackend extends EventEmitter implements ServerBackend {
         ...(signal ? { signal } : {}),
         ...(session ? { session } : {}),
         ...(recorder ? { recorder } : {}),
-        ...(secretHook ? { recording: { pauseForSecret: secretHook } } : {}),
+        ...(this.host.identity
+          ? {
+              typeSecret: async (page: Page | undefined, type: () => Promise<ToolResult>) => {
+                if (!page) return errorResult("there is no page to type the value into", json);
+                // Pinned first: the value goes into this page, the one held, or nowhere.
+                const pin = pinPage(page, "the step");
+                try {
+                  // Held whether or not anything records: a script tool is refused there as on a
+                  // page browser_login filled.
+                  this.host.guard.mark(page);
+                  await secretHook?.(page);
+                  return await pinned.run(pin, type);
+                } finally {
+                  pin.release();
+                }
+              },
+            }
+          : {}),
         ...(sample ? { sample } : {}),
         ...(engine ? { engine } : {}),
         ...(this.host.providers ? { providers: this.host.providers } : {}),
@@ -2214,6 +2355,9 @@ class SessionBackend extends EventEmitter implements ServerBackend {
                 identity: this.host.identity,
                 redactor: this.host.redactor,
                 guard: this.host.guard,
+                refuseFill: (page: Page) =>
+                  this.host.agentCode.refusal(page, "browser_login", session ?? DIRECT_SESSION),
+                fillStarts: () => this.host.agentCode.fillStarts(),
                 ...(this.host.vaultStore ? { store: this.host.vaultStore } : {}),
                 ...(secretHook ? { beforeFill: (page: Page) => secretHook(page) } : {}),
                 ...(input ? { input } : {}),
@@ -2225,8 +2369,12 @@ class SessionBackend extends EventEmitter implements ServerBackend {
             }
           : {}),
       };
-      const handled = await tool.handle(context, parsed.params);
-      const result = (scriptView ? await this.withheldScript(name, scriptView.backend, json) : undefined) ?? handled;
+      const pin = script.pin;
+      const handled = await (pin && scriptView
+        ? onPinned(pin, scriptView.backend, () => tool.handle(context, parsed.params))
+        : tool.handle(context, parsed.params));
+      const result =
+        (scriptView ? await this.withheldScript(name, pin?.page ?? stock?.currentPage(), json) : undefined) ?? handled;
       // A script may have read or set a session cookie or storage item: its value joins the
       // redactor before the result leaves, as after a stock call.
       if (SCRIPT_TOOLS.has(name) && browserContext)
@@ -2247,6 +2395,7 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       const failed = errorResult(String(error), json);
       return unchosenNow ? this.withUserTabNote(failed, unchosenNow(), json) : failed;
     } finally {
+      this.endScripts(script);
       recording?.callEnded();
       if (shared) {
         shared.sharing.after(shared.key, shared.view);
@@ -2285,16 +2434,22 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     if (sharing) return await this.callShared(running, sharing, session ?? DIRECT_SESSION, name, args, signal, options);
     const endCall = idle?.begin();
     const { backend, config } = running;
+    const script: ScriptScope = { calls: [] };
     const refused =
-      (await this.refuseScript(name, backend)) ??
+      (await this.refuseScript(name, backend, script, signal)) ??
       (launched.userBrowser
         ? (refuseUserTabClose(name, args, backend, governor) ??
           refuseUnchosenUserTab(name, backend, governor, this.chosenUserTabs))
         : undefined);
     if (refused) {
+      this.endScripts(script);
       endCall?.();
       return errorResult(refused, json);
     }
+    // The page this call acts on: its script's, or the one a replay step holds to type into.
+    const pin = script.pin ?? activePin();
+    const acting = () => (pin ? pin.page : backendContext(backend)?.currentTab()?.page);
+    this.noteAgentCode(name, args, session ?? DIRECT_SESSION, backend);
     const snapshot = config.snapshot ?? {};
     const mode = snapshot.mode;
     if (options.snapshot === false) config.snapshot = { ...snapshot, mode: "none" };
@@ -2310,30 +2465,29 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       const movedTo = name === "browser_handle_dialog" ? this.toDialogTab(backend) : undefined;
       const refusedField =
         refuseDuringCeremony(running, name) ??
-        (await this.refuseSensitive(name, args, backendContext(backend)?.currentTab()?.page, options));
+        (await this.refuseSensitive(name, args, acting(), options, session ?? DIRECT_SESSION));
       if (refusedField) result = errorResult(refusedField, json);
       else {
-        const pending = await this.beforeStock(
-          running,
-          session,
-          name,
-          args,
-          backendContext(backend)?.currentTab()?.page,
-        );
+        const pending = await this.beforeStock(running, session, name, args, acting());
         if (tuning.backgroundThrottling && !launched.userBrowser && name !== "browser_tabs")
-          await backendContext(backend)
-            ?.currentTab()
-            ?.page.bringToFront()
+          await acting()
+            ?.bringToFront()
             .catch(() => {});
-        const page = backendContext(backend)?.currentTab()?.page;
+        const page = acting();
         const key = session ?? DIRECT_SESSION;
         await running.cursor?.begin(page, key, this.clients.get(key));
+        const moved = pin ? pinRefusal(pin) : undefined;
         const refused =
           (pending?.refused ? errorResult(pending.refused, json) : undefined) ??
+          (moved ? errorResult(moved, json) : undefined) ??
           (launched.engine === "lightpanda" ? undefined : await coveredBeforeCall(page, name, args, json));
-        result = refused ?? (await this.withCursor(running, name, page, () => backend.callTool(name, args, signal)));
+        result =
+          refused ??
+          (await this.withCursor(running, name, page, () =>
+            onPinned(pin, backend, () => backend.callTool(name, args, signal)),
+          ));
         // Only a call that ran has a result to withhold.
-        if (!refused) result = (await this.withheldScript(name, backend, json)) ?? result;
+        if (!refused) result = (await this.withheldScript(name, page, json)) ?? result;
         if (movedTo) result = withTrailer(result, "Tabs", movedTo, "tabs", json);
         if (launched.userBrowser) {
           // A select of one of the person's tabs makes it one the agent works in, before the check below.
@@ -2364,6 +2518,7 @@ class SessionBackend extends EventEmitter implements ServerBackend {
         } else this.notedUserTab = undefined;
       }
     } finally {
+      this.endScripts(script);
       running.recording?.callEnded();
       endCall?.();
       governor.endCall();
@@ -2394,6 +2549,7 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     let view: SessionView | undefined;
     let result: ToolResult;
     let restore: (() => void) | undefined;
+    const script: ScriptScope = { calls: [] };
     try {
       await governor.quiet();
       view = await sharing.view(key);
@@ -2407,9 +2563,12 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       else {
         // A batch step runs now: an ended session's close lets it end first (`closeEnded`).
         if (options.outerCall !== undefined) sharing.stepStarted(call);
-        const why = await this.refuseScript(name, backend);
+        const why = await this.refuseScript(name, backend, script, signal);
         if (why) result = errorResult(why, json);
         else {
+          // The page this call acts on: its script's, or the one a replay step holds to type into.
+          const pin = script.pin ?? activePin();
+          this.noteAgentCode(name, args, key, backend);
           const snapshot = config.snapshot ?? {};
           const mode = snapshot.mode;
           if (options.snapshot === false) {
@@ -2421,26 +2580,31 @@ class SessionBackend extends EventEmitter implements ServerBackend {
           // A dialog in a popup of the session's tab (or in its opener) is answered where it shows.
           const movedTo = name === "browser_handle_dialog" ? this.toDialogTab(backend) : undefined;
           const tabs = sharing.tabView(view);
+          const acting = () => (pin ? pin.page : tabs.current());
           await governor.prepare(name, args, tabs);
           const refusedField =
-            refuseDuringCeremony(running, name) ?? (await this.refuseSensitive(name, args, tabs.current(), options));
+            refuseDuringCeremony(running, name) ?? (await this.refuseSensitive(name, args, acting(), options, key));
           if (refusedField) result = errorResult(refusedField, json);
           else {
-            const pending = await this.beforeStock(running, key, name, args, tabs.current());
+            const pending = await this.beforeStock(running, key, name, args, acting());
             if (tuning.backgroundThrottling && name !== "browser_tabs")
-              await tabs
-                .current()
+              await acting()
                 ?.bringToFront()
                 .catch(() => {});
-            const acted = tabs.current();
+            const acted = acting();
             await running.cursor?.begin(acted, key, this.clients.get(key));
+            const moved = pin ? pinRefusal(pin) : undefined;
             const refused =
               (pending?.refused ? errorResult(pending.refused, json) : undefined) ??
+              (moved ? errorResult(moved, json) : undefined) ??
               (running.launched.engine === "lightpanda" ? undefined : await coveredBeforeCall(acted, name, args, json));
             result =
-              refused ?? (await this.withCursor(running, name, acted, () => backend.callTool(name, args, signal)));
+              refused ??
+              (await this.withCursor(running, name, acted, () =>
+                onPinned(pin, backend, () => backend.callTool(name, args, signal)),
+              ));
             // Only a call that ran has a result to withhold.
-            if (!refused) result = (await this.withheldScript(name, backend, json)) ?? result;
+            if (!refused) result = (await this.withheldScript(name, acted, json)) ?? result;
             if (movedTo) result = withTrailer(result, "Tabs", movedTo, "tabs", json);
             if (await closedOwnTab(acted, name, result)) result = await afterOwnClose(backend, args, false);
             void running.cursor?.end(tabs.current(), key);
@@ -2454,6 +2618,7 @@ class SessionBackend extends EventEmitter implements ServerBackend {
         }
       }
     } finally {
+      this.endScripts(script);
       running.recording?.callEnded();
       if (view && name !== "browser_close") sharing.after(key, view);
       sharing.stepEnded(call);
@@ -2546,6 +2711,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     page: Page | undefined,
   ): Promise<void> {
     if (pending && !result.isError) this.recorderFor(session)?.commit(pending);
+    if (name === "browser_unroute" && !result.isError)
+      this.host.agentCode.routeRemoved(session ?? DIRECT_SESSION, args.pattern);
     const starts = DEVTOOLS_START.get(name);
     const stops = DEVTOOLS_STOP.get(name);
     if (starts && !result.isError) running.devtools.add(starts);
@@ -2719,12 +2886,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
    * while the script ran (a filled document coming back, here or in a tab near it) may be the one
    * that answered it, so the result, or the error, is withheld.
    */
-  private async withheldScript(
-    name: string,
-    backend: BrowserBackendInstance,
-    json: boolean,
-  ): Promise<ToolResult | undefined> {
-    const risk = await this.scriptRisk(name, backend);
+  private async withheldScript(name: string, page: Page | undefined, json: boolean): Promise<ToolResult | undefined> {
+    const risk = await this.scriptRisk(name, page);
     if (!risk || risk === "vault-code") return undefined;
     const why: Record<Exclude<ScriptRisk, "vault-code">, string> = {
       held: "while it ran, this page came to hold values browser_login filled from the vault (a filled document came back), so its result may show them. Submit the form or navigate away before running a script here.",
@@ -2742,11 +2905,46 @@ class SessionBackend extends EventEmitter implements ServerBackend {
    * The script tools near the vault (`SCRIPT_TOOLS`) are refused on a page browser_login filled,
    * until it shows another document, and on a page of the same origin in another tab, which could
    * reach it; `browser_run_code_unsafe` runs code in this process, which can read the secret
-   * store, so it is refused for an identity that has vault credentials at all.
+   * store, so it is refused for an identity that has vault credentials at all. A script tool that
+   * is not refused here runs on the page it was checked on (`script.pin`), is noted in
+   * `agentCode`, whatever happens to the call next, and its call goes into `script`: the caller
+   * ends it (`endScripts`) once the call is over. `signal` cancelling the call answers it.
    */
-  private async refuseScript(name: string, backend: BrowserBackendInstance): Promise<string | undefined> {
-    const risk = await this.scriptRisk(name, backend);
-    if (!risk) return undefined;
+  private async refuseScript(
+    name: string,
+    backend: BrowserBackendInstance,
+    script: ScriptScope,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (!SCRIPT_TOOLS.has(name)) return undefined;
+    const ctx = backendContext(backend);
+    // The page decided on, pinned before the check: what it decides holds for this page only.
+    const page = ctx?.currentTab()?.page;
+    const pin = page ? pinPage(page, name) : undefined;
+    const risk = await this.scriptRisk(name, page);
+    if (!risk) {
+      // Not refused: the script may run, and browser_login no longer fills what it can reach.
+      // Checked and noted with no await between, so a browser_login that starts either way sees
+      // the script, or the script sees it (`AgentCode.fillStarts`).
+      const filling = this.host.agentCode.fillRefusal(name);
+      if (filling) {
+        pin?.release();
+        return filling;
+      }
+      const run = this.host.agentCode.scriptRuns(name, page, ctx);
+      script.pin = pin;
+      // Ended by the caller even if the call stops before the script runs.
+      const call: ScriptCall = {
+        answered: () => void run.then((c) => c.answered()).catch(() => {}),
+        ended: async () => await (await run).ended(),
+      };
+      script.calls.push(call);
+      answeredCalls.getStore()?.add(call);
+      signal?.addEventListener("abort", () => call.answered(), { once: true });
+      await run;
+      return undefined;
+    }
+    pin?.release();
     if (risk === "vault-code") {
       const id = this.host.identity?.id;
       return `${name} is refused for browser identity "${id}" because it has vault credentials: it runs code in the server process, which can read the secret store. Use the other browser tools, or an identity without a vault.`;
@@ -2763,12 +2961,23 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     return `${name} ${why[risk]}`;
   }
 
-  /** What stands against running a script tool now on the current page of `backend`, if anything. */
-  private async scriptRisk(name: string, backend: BrowserBackendInstance): Promise<ScriptRisk | undefined> {
+  /**
+   * The script call of a call that is over: its page is read again, as it may show another
+   * document by now (`AgentCode.scriptRuns`), and the page is no longer pinned. browser_login
+   * waits until it is noted.
+   */
+  private endScripts(script: ScriptScope): void {
+    // Not awaited: a page a dialog stopped answers late, and the result must not wait on it.
+    for (const call of script.calls.splice(0)) void call.ended().catch(() => {});
+    script.pin?.release();
+    script.pin = undefined;
+  }
+
+  /** What stands against running a script tool now on `page`, if anything. */
+  private async scriptRisk(name: string, page: Page | undefined): Promise<ScriptRisk | undefined> {
     if (!SCRIPT_TOOLS.has(name)) return undefined;
     const identity = this.host.identity;
     if (name === "browser_run_code_unsafe" && identity && vaultHasSites(identity.id, identity.env)) return "vault-code";
-    const page = backendContext(backend)?.currentTab()?.page;
     // The check of a held page's last navigation (did it load another document?) is done first.
     await this.host.guard.settled();
     if (this.host.guard.unconfirmed(page)) return "unconfirmed";
@@ -2777,6 +2986,22 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     if (nearby === "same") return "nearby";
     if (nearby === "unreadable") return "unreadable";
     return undefined;
+  }
+
+  /**
+   * Before a stock call runs: the browser context of its tab is watched (`agentCode`), and a
+   * route it asks for counts from now, so a load while the call runs, or a call that fails
+   * midway, is covered. A route is removed only after a `browser_unroute` that succeeded.
+   */
+  private noteAgentCode(
+    name: string,
+    args: Record<string, unknown>,
+    session: string,
+    backend: BrowserBackendInstance,
+  ): void {
+    const page = backendContext(backend)?.currentTab()?.page;
+    if (page) this.host.agentCode.watch(page.context());
+    if (name === "browser_route") this.host.agentCode.routeAsked(session, args.pattern);
   }
 
   /** The files a stock call may have written (`withoutUnchosenUserTab`). */
@@ -2808,7 +3033,15 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     hidden?: () => boolean,
     outerCall?: number,
   ): StockAccess {
-    const current = () => (hidden?.() ? undefined : backendContext(view.backend)?.currentTab()?.page);
+    const current = () => {
+      if (hidden?.()) return undefined;
+      // A pinned call (a script tool of a turno tool) acts on its page, or not at all.
+      const pin = activePin();
+      if (!pin) return backendContext(view.backend)?.currentTab()?.page;
+      const why = pinRefusal(pin);
+      if (why) throw new Error(why);
+      return pin.page;
+    };
     return {
       schemas: this.host.stockSchemas,
       formatError: (error) => upstream().utils.z.prettifyError(error),
@@ -3455,6 +3688,7 @@ export function createHost(options: HostOptions): Host {
     tuning: options.tuning ?? {},
     redactor,
     guard,
+    agentCode: new AgentCode(),
     storage: new StorageGuard(redactor),
     ...(vaultRedaction ? { vaultRedaction } : {}),
     tabLocks: options.tabLocks ?? {},
