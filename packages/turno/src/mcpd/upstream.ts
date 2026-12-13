@@ -54,8 +54,10 @@ export interface UpstreamOptions {
   capabilities?: Record<string, unknown>;
   /** Answer roots/list inside mcpd (the instance folder); undefined means ask a client. */
   localRoots?: () => Record<string, unknown> | undefined;
-  /** Clients attached to the instance, used to route a server request when no call is in flight. */
-  attached?: () => ClientPort[];
+  /** What the operator can do about a request refused for several calls in flight, appended to the error. */
+  refusalHint?: string;
+  /** Sessions that joined the instance. With more than one, a log line that it cannot tie to a call is dropped. */
+  sessions?: () => number;
   /** Diagnostics (routing refusals). */
   log?: (line: string) => void;
 }
@@ -67,10 +69,25 @@ const CLIENT_CAPABILITY: Record<string, string> = {
   "roots/list": "roots",
 };
 
-/** Server notifications that belong to one call and are routed like server requests. */
-const ROUTED_NOTIFICATIONS = new Set(["notifications/message", "notifications/elicitation/complete"]);
+/** Where a server-to-client message goes: the call that caused it, or why none can be named. */
+type Route = { origin: ClientPort; call: Id; originId?: Id } | { error: string; code: number };
 
-type Route = { origin: ClientPort; originId?: Id } | { error: string; code: number };
+/**
+ * `_meta` key mcpd adds to a message a remote server sends on the response stream of one of
+ * mcpd's requests, with that request's id. It ties the message to its call and is removed
+ * before anything is relayed.
+ */
+export const CALL_STREAM_META = "io.turno/call";
+
+/** Remove mcpd's stream mark from a server message and return the call id it carried. */
+function takeStreamMark(m: Message): Id | undefined {
+  const meta = m.params?._meta as Record<string, unknown> | undefined;
+  if (!meta || !(CALL_STREAM_META in meta)) return undefined;
+  const { [CALL_STREAM_META]: mark, ...rest } = meta;
+  const { _meta, ...params } = m.params as Record<string, unknown>;
+  m.params = Object.keys(rest).length ? { ...params, _meta: rest } : params;
+  return typeof mark === "string" || typeof mark === "number" ? mark : undefined;
+}
 
 /** True for the error the SDK raises when a remote server no longer knows our session. */
 function sessionGone(err: unknown, hadSession: boolean): boolean {
@@ -89,6 +106,8 @@ export class Upstream {
   private nextId = 1;
   private pending = new Map<Id, Pending>();
   private progress = new Map<string, { origin: ClientPort; token: unknown; originId?: Id }>();
+  /** URL elicitations relayed to a session and not completed yet, by elicitation id. */
+  private elicitations = new Map<string, { origin: ClientPort; call: Id }>();
   private closed = false;
   init?: InitResult;
   lastActivity = Date.now();
@@ -236,6 +255,7 @@ export class Upstream {
       n++;
     }
     for (const [token, p] of this.progress) if (p.origin === client) this.progress.delete(token);
+    for (const [id, e] of this.elicitations) if (e.origin === client) this.elicitations.delete(id);
     return n;
   }
 
@@ -303,6 +323,7 @@ export class Upstream {
       p.resolve(rpcError(ErrorCode.Unavailable, message));
     }
     this.progress.clear();
+    this.elicitations.clear();
   }
 
   private handleClose(reason: string): void {
@@ -313,35 +334,33 @@ export class Upstream {
   }
 
   /**
-   * The client a server-to-client message belongs to. Stdio carries no link between a server
-   * request and the call that caused it, so: an explicit related request id wins; else the one
-   * client with calls in flight; else the only attached client. With calls in flight from
-   * several clients the message is refused rather than sent to a guess.
+   * The call a server-to-client message belongs to: the call whose response stream carried it
+   * (remote servers), else the call a related request id in `_meta` names, which must still be in
+   * flight; else the one call in flight on this server, whichever session made it. With several
+   * calls in flight or none, the message is refused rather than sent to a guess. Calls mcpd makes
+   * on its own (lists, subscriptions) belong to no session and are not counted.
    */
-  private route(method: string, params: Record<string, unknown> | undefined): Route {
+  private route(method: string, params: Record<string, unknown> | undefined, via?: Id): Route {
     const meta = params?._meta as Record<string, unknown> | undefined;
-    const related = meta?.relatedRequestId;
-    if (typeof related === "string" || typeof related === "number") {
-      const p = this.pending.get(related);
-      if (p?.origin) return { origin: p.origin, ...(p.originId !== undefined ? { originId: p.originId } : {}) };
+    const named = via ?? meta?.relatedRequestId;
+    if (typeof named === "string" || typeof named === "number") {
+      const p = this.pending.get(named);
+      if (p?.origin)
+        return { origin: p.origin, call: named, ...(p.originId !== undefined ? { originId: p.originId } : {}) };
+      return { code: ErrorCode.Ambiguous, error: `the call this ${method} names is not in flight on ${this.label}` };
     }
-    const latest = new Map<ClientPort, Pending>();
-    for (const p of this.pending.values()) if (p.origin) latest.set(p.origin, p);
-    if (latest.size === 1) {
-      const [[origin, p]] = [...latest.entries()] as [[ClientPort, Pending]];
-      return { origin, ...(p.originId !== undefined ? { originId: p.originId } : {}) };
+    const calls = [...this.pending].filter(([, p]) => p.origin);
+    if (calls.length === 1) {
+      const [[call, p]] = calls as [[Id, Pending & { origin: ClientPort }]];
+      return { origin: p.origin, call, ...(p.originId !== undefined ? { originId: p.originId } : {}) };
     }
-    if (latest.size > 1) {
+    if (calls.length > 1) {
       return {
         code: ErrorCode.Ambiguous,
-        error:
-          `${this.label} is shared by ${latest.size} sessions with calls in flight, so turno cannot tell which one this ${method} belongs to. ` +
-          `Retry when the other calls finish, or set scope = "session" (or exclusive = true) for this server in mcp.toml.`,
+        error: `${this.label} has ${calls.length} calls in flight, so turno cannot tell which one this ${method} belongs to. Retry when the other calls finish${this.opts.refusalHint ?? "."}`,
       };
     }
-    const attached = this.opts.attached?.() ?? [];
-    if (attached.length === 1) return { origin: attached[0] as ClientPort };
-    return { code: ErrorCode.MethodNotFound, error: `no client session is waiting on ${this.label}` };
+    return { code: ErrorCode.Ambiguous, error: `no call is in flight on ${this.label} for this ${method}` };
   }
 
   private onMessage(m: Message): void {
@@ -350,11 +369,12 @@ export class Upstream {
       this.settle(m.id as Id, "error" in m && m.error ? { error: m.error } : { result: m.result ?? {} });
       return;
     }
+    const via = takeStreamMark(m);
     if (isRequest(m)) {
-      void this.relayRequest(m);
+      void this.relayRequest(m, via);
       return;
     }
-    if (isNotification(m)) this.relayNotification(m);
+    if (isNotification(m)) this.relayNotification(m, via);
   }
 
   private declared(capability: string): boolean {
@@ -362,7 +382,7 @@ export class Upstream {
     return caps[capability] !== undefined;
   }
 
-  private async answer(method: string, params: Record<string, unknown> | undefined): Promise<Outcome> {
+  private async answer(method: string, params: Record<string, unknown> | undefined, via?: Id): Promise<Outcome> {
     if (method === "ping") return { result: {} };
     const capability = CLIENT_CAPABILITY[method];
     if (method === "roots/list") {
@@ -372,7 +392,7 @@ export class Upstream {
     if (capability && !this.declared(capability)) {
       return rpcError(ErrorCode.MethodNotFound, `turno did not offer ${capability} to ${this.label}`);
     }
-    const target = this.route(method, params);
+    const target = this.route(method, params, via);
     if ("error" in target) {
       this.opts.log?.(`${this.label}: refused ${method}: ${target.error}`);
       return rpcError(target.code, target.error);
@@ -383,12 +403,22 @@ export class Upstream {
         `the client session behind ${this.label} does not support ${capability}`,
       );
     }
-    return target.origin.request(method, params, target.originId);
+    const elicitationId = method === "elicitation/create" ? params?.elicitationId : undefined;
+    if (typeof elicitationId !== "string") return target.origin.request(method, params, target.originId);
+    // A URL elicitation completes later with a notification that only names this id.
+    const held = this.elicitations.get(elicitationId);
+    if (held && held.origin !== target.origin) {
+      return rpcError(ErrorCode.InvalidParams, `${this.label} sent elicitation id ${elicitationId}, which is in use`);
+    }
+    this.elicitations.set(elicitationId, { origin: target.origin, call: target.call });
+    const outcome = await target.origin.request(method, params, target.originId);
+    if ("error" in outcome || outcome.result.action !== "accept") this.elicitations.delete(elicitationId);
+    return outcome;
   }
 
-  private async relayRequest(m: Message): Promise<void> {
+  private async relayRequest(m: Message, via?: Id): Promise<void> {
     const id = m.id as Id;
-    const outcome = await this.answer(m.method as string, m.params);
+    const outcome = await this.answer(m.method as string, m.params, via);
     const reply: Message =
       "error" in outcome
         ? { jsonrpc: "2.0", id, error: outcome.error }
@@ -396,7 +426,7 @@ export class Upstream {
     await this.send(reply).catch(() => {});
   }
 
-  private relayNotification(m: Message): void {
+  private relayNotification(m: Message, via?: Id): void {
     const method = m.method as string;
     if (method === "notifications/progress") {
       const token = String(m.params?.progressToken);
@@ -408,15 +438,36 @@ export class Upstream {
       // The server gave up on a request it sent us; nothing to undo on our side.
       return;
     }
-    if (ROUTED_NOTIFICATIONS.has(method)) {
-      const target = this.route(method, m.params);
+    if (method === "notifications/elicitation/complete") {
+      this.relayCompletion(m.params);
+      return;
+    }
+    if (method === "notifications/message") {
+      const target = this.route(method, m.params, via);
       if (!("error" in target)) {
         target.origin.notify(method, m.params, target.originId);
         return;
       }
-      // Several sessions in flight: a log line or completion for one of them must not reach the others.
-      if (target.code === ErrorCode.Ambiguous) return;
+      // A log line that it cannot tie to a call goes to the instance's one session, and to none when there are several.
+      if ((this.opts.sessions?.() ?? 0) > 1) return;
     }
     this.opts.onBroadcast?.(method, m.params);
+  }
+
+  /** An elicitation's completion goes to the session it was relayed to, on its call's stream while that runs. */
+  private relayCompletion(params: Record<string, unknown> | undefined): void {
+    const id = params?.elicitationId;
+    const e = typeof id === "string" ? this.elicitations.get(id) : undefined;
+    if (!e) {
+      this.opts.log?.(`${this.label}: dropped an elicitation completion with an unknown id`);
+      return;
+    }
+    this.elicitations.delete(id as string);
+    const call = this.pending.get(e.call);
+    e.origin.notify(
+      "notifications/elicitation/complete",
+      params,
+      call?.origin === e.origin ? call.originId : undefined,
+    );
   }
 }
