@@ -1,4 +1,6 @@
 import type { BrowserContext, Frame, Page, Request } from "patchright-core";
+import { siteKey } from "./redact.js";
+import { routeScope } from "./route-scope.js";
 
 /**
  * What the agent's own code may have left in the browser, for `browser_login` (and a flow that
@@ -16,6 +18,12 @@ import type { BrowserContext, Frame, Page, Request } from "patchright-core";
  * own security origin (an about:blank window has its opener's). A frame that does not answer
  * counts with its URL's origin; one with no URL of its own (about:blank, srcdoc) that does not
  * answer while a script runs counts as every origin.
+ *
+ * The other way round, a route that answers with a body of its own (`ownBody`) is not added
+ * where a value went in (`routeRefusal`): whatever its pattern while a page shows a filled
+ * document, since such a route can answer any request that page makes, and for this server's life
+ * when its pattern can match an address of a site a value went into, since a page of the site can
+ * reach the site's other pages.
  *
  * None of this is a guarantee against an agent that runs scripts: an identity policy that turns
  * the script tools off is (`policy.ts`). This is a second defense, and it knows only what this
@@ -52,8 +60,14 @@ export class AgentCode {
   private readonly origins = new Set<string>();
   /** The route patterns each session asked for and has not removed. */
   private readonly routes = new Map<string, Set<string>>();
+  /** The patterns of the routes with a body of their own each session added and has not removed. */
+  private readonly bodyRoutes = new Map<string, Set<string>>();
+  /** Sites of the pages a vault or sensitive value went into (`filled`), for this server's life. */
+  private readonly filledSites = new Set<string>();
   /** `browser_run_code_unsafe` ran, or an origin could not be read: every page counts. */
   private everywhere: "server-code" | "unreadable" | undefined;
+  /** `browser_run_code_unsafe` ran, whatever `everywhere` held before: person steps do not start. */
+  private serverCode = false;
   /** A route was active at some point: a context watched only later may have missed a load. */
   private routedOnce = false;
   /** Contexts whose requests are watched; `blind` when watching began after a route was active. */
@@ -158,7 +172,10 @@ export class AgentCode {
         return end;
       },
     };
-    if (name === "browser_run_code_unsafe") this.everywhere ??= "server-code";
+    if (name === "browser_run_code_unsafe") {
+      this.serverCode = true;
+      this.everywhere ??= "server-code";
+    }
     if (page) {
       this.watch(page.context());
       await this.note(page);
@@ -193,6 +210,30 @@ export class AgentCode {
     };
   }
 
+  /**
+   * A value goes into `page` (the vault guard holds it, or a flow types a value from the secret
+   * store): the sites of its frames count as filled from now on, for this server's life. A frame
+   * with no URL of its own (about:blank, srcdoc) counts with its security origin once it is read.
+   */
+  filled(page: Page): void {
+    for (const frame of page.frames()) {
+      const site = urlSite(frame.url());
+      if (site) {
+        this.filledSites.add(site);
+        continue;
+      }
+      void Promise.resolve()
+        .then(() => frame.evaluate(() => self.origin, undefined, undefined, true))
+        .then(
+          (origin) => {
+            const read = typeof origin === "string" && origin !== "null" ? siteKey(origin) : undefined;
+            if (read) this.filledSites.add(read);
+          },
+          () => undefined,
+        );
+    }
+  }
+
   /** A session asks for a route: it counts from now, until a call that removes it succeeds. */
   routeAsked(session: string, pattern: unknown): void {
     if (typeof pattern !== "string") return;
@@ -202,10 +243,110 @@ export class AgentCode {
     this.routedOnce = true;
   }
 
+  /**
+   * Why a route (`args` as `browser_route` takes them) is not added, or undefined. A route with
+   * its own body (`ownBody`) is refused when its pattern can match an address of a site a value
+   * went into (`filled`), and when it can match any address while a page shows a filled document
+   * or a person step is open (`now`), since such a route can answer any request that page makes.
+   * The caller notes an allowed route (`routeAsked`, `bodyRouteAsked`) with no await between, so
+   * a browser_login that holds a page, or a person step that starts, either way sees the route,
+   * or the route sees the page held or the step open.
+   */
+  routeRefusal(
+    args: Record<string, unknown>,
+    now: "filled" | "step" | undefined,
+    baseURL?: string,
+  ): string | undefined {
+    if (!ownBody(args) || (!now && this.filledSites.size === 0)) return undefined;
+    const pattern = args.pattern;
+    const keep =
+      "A route without a body (a status alone, which blocks the request, or request headers only, which pass it on to the site) is added as before.";
+    const scope = typeof pattern === "string" ? routeScope(pattern, baseURL) : undefined;
+    const named = typeof pattern === "string" ? JSON.stringify(pattern) : "this pattern";
+    const head = `browser_route adds no route with a body of its own for ${named}`;
+    const during = {
+      filled:
+        "while a page shows a document that holds a value from the vault or a password (filled by browser_login or a flow, or typed by the person in a step)",
+      step: "while a person step (browser_request_human) is open, where the person may type a password",
+    };
+    if (now && (!scope || scope.reachesAny()))
+      return `${head} ${during[now]}: such a route can answer any request that page makes${scope ? "" : ", and the pattern could not be read the way Playwright matches it, so it counts as matching every address"}. Nothing was added. Once ${now === "filled" ? "that page has moved on to another document" : "the step has ended"}, a pattern that matches no address of a site that was filled can be routed. ${keep}`;
+    if (!scope)
+      return `${head}: a value from the vault or a password went into a page in this server, and the pattern could not be read the way Playwright matches it, so it counts as matching every address. Nothing was added. ${keep}`;
+    const sites = [...this.filledSites].filter((site) => scope.reachesSite(site));
+    if (sites.length)
+      return `${head}: a value from the vault or a password went into a page of ${sites.join(", ")} in this server, and the pattern can match an address of that site (any subdomain or port). This holds while this server runs. Nothing was added. ${keep}`;
+    return undefined;
+  }
+
+  /**
+   * Whether a script of the agent counts on `page`, read as `refusal` reads it for browser_login:
+   * a script of the agent still runs; every origin counts; or the page is in a context first watched after a route of the agent was
+   * active; or a frame's origin, by URL or by its own security origin (an about:blank window
+   * counts with the page that opened it), is one a script ran on or that loaded something while a
+   * route was active. A frame that goes away while it is read counts. Changes nothing.
+   */
+  async scriptCountsOn(page: Page): Promise<boolean> {
+    await Promise.allSettled([...this.ending]);
+    await Promise.all([...this.reads]);
+    // A script still running (its call may be answered already) may reach any page.
+    if (this.running.size > 0) return true;
+    if (this.everywhere !== undefined) return true;
+    const watched = this.contexts.get(page.context());
+    if (this.routedOnce && (!watched || watched.blind)) return true;
+    if (this.origins.size === 0) return false;
+    if (urlOrigins(page).some((origin) => this.origins.has(origin))) return true;
+    const found = await securityOrigins(page, "gone");
+    return found === undefined || found.some((origin) => this.origins.has(origin));
+  }
+
+  /** A session added a route with a body of its own (`ownBody`): `bodyRouteRefusal` names it. */
+  bodyRouteAsked(session: string, pattern: unknown): void {
+    if (typeof pattern !== "string") return;
+    const own = this.bodyRoutes.get(session) ?? new Set<string>();
+    own.add(pattern);
+    this.bodyRoutes.set(session, own);
+  }
+
+  /**
+   * Why `what` (a person step) does not start in this browser, or undefined: once
+   * browser_run_code_unsafe ran (`serverCode`), code of the agent can be on every page, where the
+   * person may type a password, until this server ends.
+   */
+  serverCodeRefusal(what: string): string | undefined {
+    if (!this.serverCode) return undefined;
+    return `${what} starts no step in this browser: browser_run_code_unsafe ran, and code run there can add scripts and routes to every page that this server cannot list, where the person may type a password. Nothing was started. This holds while this server runs, whatever the agent closes or reloads: restart the server, or use another identity, for a step.${
+      this.userBrowser
+        ? " This is the person's own Chrome, where that code outlives this server too: the person also closes the tabs the agent used or restarts Chrome first."
+        : ""
+    }`;
+  }
+
+  /**
+   * Why `what` (a person step) does not start while a route with a body of its own is active that
+   * can answer a request of the page (any http(s) address; a pattern that cannot be read counts),
+   * or undefined. The message names each such pattern and who can remove it.
+   */
+  bodyRouteRefusal(what: string, session: string, baseURL?: string): string | undefined {
+    const reaching = (patterns: Set<string> | undefined) =>
+      [...(patterns ?? [])].filter((pattern) => routeScope(pattern, baseURL)?.reachesAny() ?? true);
+    const mine = reaching(this.bodyRoutes.get(session));
+    const others = [...this.bodyRoutes.entries()].filter(([s]) => s !== session).flatMap(([, p]) => reaching(p));
+    if (!mine.length && !others.length) return undefined;
+    const list = (patterns: string[]) => [...new Set(patterns)].map((p) => JSON.stringify(p)).join(", ");
+    const remove = [
+      ...(mine.length ? [`browser_unroute removes this session's ${list(mine)}`] : []),
+      ...(others.length ? [`another session's ${list(others)} go only with that session's browser_unroute`] : []),
+    ].join("; ");
+    return `${what} does not start while a route added with browser_route answers with a body of its own: it can answer any request of the page where the person may type a password. Nothing was started. Remove it first: ${remove}.`;
+  }
+
   /** A session removed its route `pattern`, or all of its routes. */
   routeRemoved(session: string, pattern: unknown): void {
     if (typeof pattern === "string") this.routes.get(session)?.delete(pattern);
     else this.routes.delete(session);
+    if (typeof pattern === "string") this.bodyRoutes.get(session)?.delete(pattern);
+    else this.bodyRoutes.delete(session);
   }
 
   /**
@@ -225,7 +366,7 @@ export class AgentCode {
         ? "This is the person's own Chrome, where that code outlives this server too: before signing in again, the person also closes this site's tabs or restarts Chrome, and clears this site's data if a script may have registered a service worker."
         : "With an identity that has a persistent profile, something a script left installed for a site, such as a service worker, can stay active after the browser restarts, and a later server does not know about it: the person clears the site's data before signing in again."
     } What protects the vault's values from the agent's scripts is an identity policy that turns the script tools off (evaluate and run_code).`;
-    if (this.everywhere === "server-code")
+    if (this.serverCode)
       return `${what} puts no vault value into a page in this browser: browser_run_code_unsafe ran, and code run there can add scripts and routes to every page that this server cannot list. Nothing was filled. ${after}`;
     if (this.everywhere === "unreadable")
       return `${what} puts no vault value into a page in this browser: a script of the agent ran on a page with a frame whose origin could not be read (one with no URL of its own that did not answer, or one that went away while it was read), so every origin counts. Nothing was filled. ${after}`;
@@ -324,6 +465,21 @@ function tabUrl(page: Page | undefined): string {
   } catch {
     return "a tab that is closing";
   }
+}
+
+/**
+ * Whether a `browser_route` call answers with a body of its own: a `body` that is not empty. With
+ * only a `status` it answers with an empty body, which blocks the request; with neither it passes
+ * the request on to the site, its request headers changed or not.
+ */
+export function ownBody(args: Record<string, unknown>): boolean {
+  return args.body !== undefined && args.body !== "";
+}
+
+/** The site (`siteKey`) of a URL with an origin of its own. */
+function urlSite(url: string): string | undefined {
+  const o = origin(url);
+  return o ? siteKey(o) : undefined;
 }
 
 function origin(url: string): string | undefined {

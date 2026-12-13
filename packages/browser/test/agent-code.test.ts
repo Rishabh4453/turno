@@ -120,6 +120,9 @@ describe("AgentCode routes", () => {
     const code = new AgentCode();
     await ran(code, "browser_run_code_unsafe", undefined);
     expect(await code.refusal(page(), "browser_login", "a")).toMatch(/browser_run_code_unsafe ran/);
+    expect(code.serverCodeRefusal("browser_request_human")).toMatch(
+      /browser_request_human starts no step in this browser: browser_run_code_unsafe ran.*restart the server, or use another identity/,
+    );
   });
 });
 
@@ -151,6 +154,45 @@ describe("AgentCode origins", () => {
       await ran(code, "browser_evaluate", page([{ url: "https://app.example/", answer: "origin" }, frame]));
       expect(await code.refusal(signIn(), "browser_login", "a"), frame.answer).toMatch(/so every origin counts/);
     }
+  });
+
+  it("refuses a person step once browser_run_code_unsafe ran, also after a frame left every origin counting", async () => {
+    const code = new AgentCode();
+    const gone = page([
+      { url: "https://app.example/", answer: "origin" },
+      { url: "https://app.example/", answer: "gone" },
+    ]);
+    await ran(code, "browser_evaluate", gone);
+    expect(await code.refusal(signIn(), "browser_login", "a")).toMatch(/so every origin counts/);
+    expect(code.serverCodeRefusal("browser_request_human")).toBeUndefined();
+    await ran(code, "browser_run_code_unsafe", undefined);
+    expect(code.serverCodeRefusal("browser_request_human")).toMatch(/browser_run_code_unsafe ran/);
+    expect(await code.refusal(signIn(), "browser_login", "a")).toMatch(/browser_run_code_unsafe ran/);
+  });
+
+  it("tells whether a script of the agent counts on a page, as browser_login reads it", async () => {
+    const code = new AgentCode();
+    expect(await code.scriptCountsOn(signIn())).toBe(false);
+    await ran(code, "browser_evaluate", page([{ url: "https://opener.example/", answer: "origin" }]));
+    expect(await code.scriptCountsOn(page([{ url: "https://opener.example/login", answer: "origin" }]))).toBe(true);
+    // An about:blank window the marked page opened counts with its security origin.
+    const blank = page([{ url: "about:blank", answer: "origin" }]);
+    expect(await code.refusal(blank, "browser_login", "a")).toMatch(/a script of the agent/);
+    expect(await code.scriptCountsOn(blank)).toBe(true);
+    expect(await code.scriptCountsOn(signIn())).toBe(false);
+    // A script of the agent that still runs may reach any page.
+    const running = await code.scriptRuns(
+      "browser_evaluate",
+      page([{ url: "https://opener.example/", answer: "origin" }]),
+    );
+    expect(await code.scriptCountsOn(signIn())).toBe(true);
+    await running.ended();
+    expect(await code.scriptCountsOn(signIn())).toBe(false);
+    // A context first watched after a route of the agent was active counts whole.
+    const routed = new AgentCode();
+    routed.routeAsked("a", "**/login");
+    routed.routeRemoved("a", "**/login");
+    expect(await routed.scriptCountsOn(signIn())).toBe(true);
   });
 
   it("says the refusal lasts while the server runs, what a persistent profile keeps after a restart, what the person does in their own Chrome, and that the policy is what protects", async () => {

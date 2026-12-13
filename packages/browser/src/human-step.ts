@@ -354,6 +354,7 @@ export interface StepRun {
   fields: number;
   liveInputs: number;
   targetClicked: boolean;
+  notice?: string;
 }
 
 export interface StepDeps {
@@ -383,6 +384,16 @@ export interface StepDeps {
   banner?: { title: string; hint: string };
   /** What the step is for, as the live view and Chrome's highlight show it (default: a step). */
   cue?: HumanCueKind;
+  /**
+   * Whether a script of the agent counts on the step's page (`AgentCode.scriptCountsOn`): read as
+   * the step opens and again once the calls that started before it have ended. When it does, the
+   * banner and the live view say so in the step's language, and the result in English.
+   */
+  notice?: (page: Page) => Promise<boolean>;
+  /** The step holds the browser: its pause began at `since`. */
+  held?(since: number | undefined): void;
+  /** The step lets the browser go: called right before the held calls resume. */
+  released?(): void;
   pollMs?: number;
   drainMs?: number;
   now?: () => number;
@@ -467,26 +478,36 @@ export async function runStep(params: StepParams, deps: StepDeps): Promise<StepR
   const deadline = began + params.timeoutMs;
   const before = await watch.tabStates();
   const startUrl = page.url();
+  const scriptNotice = uiStrings(deps.locale).step.scriptNotice;
+  const counts = async () => (deps.notice ? await deps.notice(page).catch(() => true) : false);
+  let notice = (await counts()) ? scriptNotice : undefined;
   // Read over the protocol (no script in the page), for the live view and Chrome's highlight.
   const box = target ? await target.handle.boundingBox().catch(() => null) : null;
-  const cue: HumanCue = {
+  const cueOf = (): HumanCue => ({
     kind: deps.cue ?? "step",
     text: params.instruction,
-    ...(deps.banner ? { detail: deps.banner.hint } : {}),
+    ...(deps.banner || notice ? { detail: [notice, deps.banner?.hint].filter(Boolean).join(" ") } : {}),
     ...(box ? { box } : {}),
     page,
-  };
+  });
+  const cue = cueOf();
   if (!(await watch.pause(deps.by ?? HUMAN_STEP_TOOL, false, { step: true, until: deadline, cue }))) {
     await target?.handle.dispose().catch(() => {});
     const by = watch.gate.paused?.by ?? "the user";
     return { error: `the browser is paused (${by}); call again once it is resumed` };
   }
   const mine = watch.gate.paused?.since;
+  deps.held?.(mine);
   if (deps.session !== undefined) watch.follow(deps.session, page);
 
   // Calls that started before the pause finish first: their input is the agent's, not the person's.
   const drainEnd = now() + (deps.drainMs ?? DRAIN_MS);
   while (watch.inFlight > 0 && now() < drainEnd) await sleep(25);
+  // One of them may have run a script on this page: read again, before the person has the page.
+  if (!notice && deps.notice && (await counts())) {
+    notice = scriptNotice;
+    if (watch.gate.paused?.since === mine) watch.recue?.(cueOf());
+  }
 
   const strings = uiStrings(deps.locale).step;
   const view: StepView = {
@@ -494,7 +515,7 @@ export async function runStep(params: StepParams, deps: StepDeps): Promise<StepR
     lang: deps.locale ?? "en",
     title: deps.banner?.title ?? strings.title,
     instruction: params.instruction,
-    hint: deps.banner?.hint ?? (params.done ? strings.hintDone : strings.hintAuto),
+    hint: [deps.banner?.hint ?? (params.done ? strings.hintDone : strings.hintAuto), notice].filter(Boolean).join(" "),
     done: params.done ? strings.done : null,
   };
   const banner = new StepBanner(page, view, target);
@@ -557,6 +578,7 @@ export async function runStep(params: StepParams, deps: StepDeps): Promise<StepR
     }
   } catch (error) {
     // Never leave the browser held: the calls waiting for the step go on.
+    deps.released?.();
     if (ours()) watch.resume();
     throw error;
   } finally {
@@ -573,6 +595,7 @@ export async function runStep(params: StepParams, deps: StepDeps): Promise<StepR
   if (totals.sensitive && !page.isClosed()) deps.guard.mark(page);
   const after = await watch.tabStates();
   const liveInputs = watch.gate.inputsOf(mine);
+  deps.released?.();
   if (ours()) watch.resume();
   const current = deps.currentPage() ?? (page.isClosed() ? undefined : page);
   const { lines } = describeChanges(
@@ -593,6 +616,7 @@ export async function runStep(params: StepParams, deps: StepDeps): Promise<StepR
     fields: totals.fields,
     liveInputs,
     targetClicked: totals.targetClicked,
+    ...(notice ? { notice: STEP_SCRIPT_NOTICE } : {}),
   };
 }
 
@@ -657,6 +681,9 @@ function endText(ended: StepEnd, params: StepParams): string {
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
+/** What a step's result tells the agent when the step said a script of the agent counts on its page. */
+export const STEP_SCRIPT_NOTICE = uiStrings("en").step.scriptNotice;
+
 /** The result of a step: why it ended and what changed, never a value the person typed. */
 export function stepResult(o: {
   params: StepParams;
@@ -669,6 +696,7 @@ export function stepResult(o: {
   fields: number;
   liveInputs: number;
   targetClicked?: boolean;
+  notice?: string | undefined;
   json: boolean;
 }): ToolResult {
   const isError = o.ended === "timeout" || o.ended === "cancelled";
@@ -686,11 +714,13 @@ export function stepResult(o: {
       fieldsChanged: o.fields,
       liveViewInputs: o.liveInputs,
       ...(o.targetClicked !== undefined ? { targetClicked: o.targetClicked } : {}),
+      ...(o.notice ? { notice: o.notice } : {}),
     };
     return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError } : {}) };
   }
   const out = [isError ? "### Error" : "### Person step"];
   out.push(`The step ended after ${formatPause(o.waitedMs)}: ${why}.`);
+  if (o.notice) out.push(`The person was told: ${o.notice}`);
   if (o.url !== undefined) out.push(`Current tab: ${o.url}${o.title ? ` (${JSON.stringify(o.title)})` : ""}`);
   out.push("While the person had the browser:");
   const lines = [...o.lines];

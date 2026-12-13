@@ -112,7 +112,7 @@ import { NavigationGuard } from "./policy-guard.js";
 import { FlowRecorder, type PendingStep } from "./recorder.js";
 import { Recording, tracesTmpDir } from "./recordings.js";
 import { Redactor, redactStream, SCRIPT_TOOLS, VaultGuard } from "./redact.js";
-import { AgentCode, type ScriptCall, codeUrlRefusal } from "./agent-code.js";
+import { AgentCode, type ScriptCall, codeUrlRefusal, ownBody } from "./agent-code.js";
 import { UrlMask } from "./url-mask.js";
 import { StorageGuard } from "./storage-guard.js";
 import { type SystemProxy, systemProxy } from "./system-proxy.js";
@@ -815,6 +815,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
   private readonly watch: BrowserWatch;
   /** The person step a call waits for in pieces (`step-wait.ts`), with the watch's pause. */
   private readonly steps: StepTable<StepResultOf>;
+  /** How the person step in `steps` holds the browser, as `runStep` reports it (`stepHolds`). */
+  private stepHold: { step?: OpenStep<StepResultOf>; since?: number; released: boolean } | undefined;
 
   constructor(
     private readonly host: {
@@ -1975,8 +1977,11 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     if (!page) return undefined;
     if (name === "browser_click") return await this.refuseLastClick(args, page);
     // A flow's value from the secret store goes nowhere code of the agent may reach, as browser_login's.
-    if (options.fromSecretStore)
+    if (options.fromSecretStore) {
+      // Its sites count as filled from now on (`AgentCode.filled`), before anything can await.
+      this.host.agentCode.filled(page);
       return await this.host.agentCode.refusal(page, `${name} with a value from the secret store`, session);
+    }
     if (!TYPING_TOOLS.has(name)) return undefined;
     const kind = await typesIntoSensitive(page, name, args).catch(() => undefined);
     return kind ? sensitiveRefusal(name, kind) : undefined;
@@ -2449,7 +2454,14 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     // The page this call acts on: its script's, or the one a replay step holds to type into.
     const pin = script.pin ?? activePin();
     const acting = () => (pin ? pin.page : backendContext(backend)?.currentTab()?.page);
-    this.noteAgentCode(name, args, session ?? DIRECT_SESSION, backend);
+    // Which pages hold a fill is current once their last navigations are checked.
+    if (name === "browser_route") await this.host.guard.settled();
+    const routeRefused = this.noteAgentCode(name, args, session ?? DIRECT_SESSION, backend);
+    if (routeRefused) {
+      this.endScripts(script);
+      endCall?.();
+      return errorResult(routeRefused, json);
+    }
     const snapshot = config.snapshot ?? {};
     const mode = snapshot.mode;
     if (options.snapshot === false) config.snapshot = { ...snapshot, mode: "none" };
@@ -2563,12 +2575,14 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       else {
         // A batch step runs now: an ended session's close lets it end first (`closeEnded`).
         if (options.outerCall !== undefined) sharing.stepStarted(call);
-        const why = await this.refuseScript(name, backend, script, signal);
+        let why = await this.refuseScript(name, backend, script, signal);
+        // The page this call acts on: its script's, or the one a replay step holds to type into.
+        const pin = script.pin ?? activePin();
+        // Which pages hold a fill is current once their last navigations are checked.
+        if (!why && name === "browser_route") await this.host.guard.settled();
+        why ??= this.noteAgentCode(name, args, key, backend);
         if (why) result = errorResult(why, json);
         else {
-          // The page this call acts on: its script's, or the one a replay step holds to type into.
-          const pin = script.pin ?? activePin();
-          this.noteAgentCode(name, args, key, backend);
           const snapshot = config.snapshot ?? {};
           const mode = snapshot.mode;
           if (options.snapshot === false) {
@@ -2851,10 +2865,23 @@ class SessionBackend extends EventEmitter implements ServerBackend {
         ? await this.lastClickOf(page, params.target).catch(() => undefined)
         : undefined;
     const said = uiStrings(running.locale).lastClick;
+    // From these checks to `steps.open` below nothing awaits: a route asked for meanwhile sees the
+    // step open (`noteAgentCode`), or the step sees the route; browser_run_code_unsafe waits
+    // behind an open step.
+    const baseURL = this.host.config.browser?.contextOptions?.baseURL;
+    const routed =
+      this.host.agentCode.serverCodeRefusal(HUMAN_STEP_TOOL) ??
+      this.host.agentCode.bodyRouteRefusal(
+        HUMAN_STEP_TOOL,
+        session ?? DIRECT_SESSION,
+        typeof baseURL === "string" ? baseURL : undefined,
+      );
+    if (routed) return errorResult(routed, json);
     const banner = click
       ? { title: said.title, hint: [said[click.kind], ...click.consequence.map((c) => `${c}.`), said.hint].join(" ") }
       : undefined;
     if (!unseen) this.notify(click ? said.title.toLowerCase() : "your turn", params.instruction);
+    const hold: { step?: OpenStep<StepResultOf>; since?: number; released: boolean } = { released: false };
     // The step runs on its own: a call that stops waiting leaves it up for the next one.
     const stop = new AbortController();
     const run = runStep(params, {
@@ -2870,6 +2897,14 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       currentPage: () => stock.currentPage(),
       locale: running.locale,
       cue: click ? "last-click" : this.challengeUrls.get(page) === page.url() ? "captcha" : "step",
+      // Said, not refused: a script of the agent counts on this page, as browser_login reads it.
+      notice: (p) => this.host.agentCode.scriptCountsOn(p),
+      held: (since) => {
+        if (since !== undefined) hold.since = since;
+      },
+      released: () => {
+        hold.released = true;
+      },
     });
     const step = this.steps.open(
       { by: HUMAN_STEP_TOOL, instruction: params.instruction, timeoutMs: params.timeoutMs },
@@ -2877,6 +2912,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       () => stop.abort(),
     );
     if ("busy" in step) return errorResult(stepBusyMessage(step.busy, Date.now() - step.busy.began), json);
+    hold.step = step;
+    this.stepHold = hold;
     return await wait(step);
   }
 
@@ -2930,6 +2967,12 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       if (filling) {
         pin?.release();
         return filling;
+      }
+      // A call that passed the hold before a person step opened: the step checked for this state
+      // with no await before it opened, so code that could reach every page does not start under it.
+      if (name === "browser_run_code_unsafe" && this.stepHolds()) {
+        pin?.release();
+        return `${name} is refused while a person step (${HUMAN_STEP_TOOL}) is open: code run there can reach every page, where the person may type a password. Call it again once the step has ended.`;
       }
       const run = this.host.agentCode.scriptRuns(name, page, ctx);
       script.pin = pin;
@@ -2989,19 +3032,42 @@ class SessionBackend extends EventEmitter implements ServerBackend {
   }
 
   /**
+   * Whether a person step holds the browser now: from the moment it opens until `runStep` lets
+   * the held calls resume (or the person resumes them), so a call that resumes with them is not
+   * refused as if the step still ran. A step `runStep` does not run (a passkey prompt) holds
+   * while it runs.
+   */
+  private stepHolds(): boolean {
+    const running = this.steps.running;
+    if (!running) return false;
+    const hold = this.stepHold;
+    if (!hold || hold.step !== running) return true;
+    if (hold.released) return false;
+    return hold.since === undefined || this.watch.gate.paused?.since === hold.since;
+  }
+
+  /**
    * Before a stock call runs: the browser context of its tab is watched (`agentCode`), and a
    * route it asks for counts from now, so a load while the call runs, or a call that fails
-   * midway, is covered. A route is removed only after a `browser_unroute` that succeeded.
+   * midway, is covered. A route is removed only after a `browser_unroute` that succeeded. Returns
+   * why a route with a body of its own is refused where a value went in (`AgentCode.routeRefusal`).
    */
   private noteAgentCode(
     name: string,
     args: Record<string, unknown>,
     session: string,
     backend: BrowserBackendInstance,
-  ): void {
+  ): string | undefined {
     const page = backendContext(backend)?.currentTab()?.page;
     if (page) this.host.agentCode.watch(page.context());
-    if (name === "browser_route") this.host.agentCode.routeAsked(session, args.pattern);
+    if (name !== "browser_route") return undefined;
+    const baseURL = this.host.config.browser?.contextOptions?.baseURL;
+    const now = this.host.guard.holdsAny() ? "filled" : this.stepHolds() ? "step" : undefined;
+    const refused = this.host.agentCode.routeRefusal(args, now, typeof baseURL === "string" ? baseURL : undefined);
+    if (refused) return refused;
+    this.host.agentCode.routeAsked(session, args.pattern);
+    if (ownBody(args)) this.host.agentCode.bodyRouteAsked(session, args.pattern);
+    return undefined;
   }
 
   /** The files a stock call may have written (`withoutUnchosenUserTab`). */
@@ -3672,6 +3738,9 @@ export function createHost(options: HostOptions): Host {
   // What the server says on stderr (server.log for a background server) leaves through it too.
   if (options.identity) redactStream(process.stderr, redactor);
   const guard = new VaultGuard();
+  const agentCode = new AgentCode();
+  // A page the guard holds is one a value went into: a route with a body of its own stays off its site.
+  guard.onMark = (page) => agentCode.filled(page);
   // A one-time code helper the variable names wrongly is said once as the server starts.
   const helperProblem = options.identity ? codeHelperState(options.identity.env).problem : undefined;
   if (helperProblem) process.stderr.write(`turno-browser-mcp: ${helperProblemNote(helperProblem)}\n`);
@@ -3688,7 +3757,7 @@ export function createHost(options: HostOptions): Host {
     tuning: options.tuning ?? {},
     redactor,
     guard,
-    agentCode: new AgentCode(),
+    agentCode,
     storage: new StorageGuard(redactor),
     ...(vaultRedaction ? { vaultRedaction } : {}),
     tabLocks: options.tabLocks ?? {},

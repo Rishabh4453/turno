@@ -247,13 +247,16 @@ What it guards against:
   opener's; any page while a route the agent added with `browser_route` is active, and afterwards
   a page of an origin that loaded something while it was, in any browser context; and every page
   once `browser_run_code_unsafe` ran, since init scripts and routes added from there cannot be
-  listed. This holds while the server runs, whatever the agent closes or reloads, attach mode
-  included, since such code can outlive its page. With an identity that has a persistent profile,
-  something a script left installed for a site, such as a service worker, can stay active after
-  the browser restarts, and a later server does not know about it, so the person clears the site's
-  data before signing in again; in attach mode the person also closes the site's tabs or restarts
-  Chrome before signing in again. A frame that does not answer counts with its URL's origin; one
-  with no URL of its own that does not answer while a script runs counts as every origin. The
+  listed. Once `browser_run_code_unsafe` ran, `browser_request_human` starts no step either (the
+  refusal says to restart the server or use another identity), and `browser_run_code_unsafe` does
+  not run while a step is open. This holds while the server runs, whatever the agent closes or
+  reloads, attach mode included, since such code can outlive its page. With an identity that has a
+  persistent profile, something a script left installed for a site, such as a service worker, can
+  stay active after the browser restarts, and a later server does not know about it, so the
+  person clears the site's data before signing in again; in attach mode the person also closes
+  the site's tabs or restarts Chrome before signing in again. A frame that does not answer counts
+  with its URL's origin; one with no URL of its own that does not answer while a script runs
+  counts as every origin. The
   refusal says what to do; nothing is filled in its place. While `browser_login` fills, a flow's
   `browser_login` step included, the script tools are refused on every page, and `browser_login`
   fills no page while a script tool call is still running. A script tool runs on the page it was
@@ -272,6 +275,35 @@ What it guards against:
   PDF, audio, video, or a PNG, JPEG, GIF, WebP, AVIF, BMP or icon image. A password goes only into
   `<input type="password">`, a username and a code only into text inputs, also when the model
   names the field.
+- **Being reached by a route.** `browser_route` adds no route with a body of its own (a non-empty
+  `body`) where a value went in. A value went in where `browser_login` filled it, where a flow
+  typed a value from the secret store, where the person typed a password or code in a
+  `browser_request_human` step and the tab still shows that document when the step ends, and, only
+  while recording or with the live view on, where `browser_type` or `browser_fill_form` typed into
+  a password field or typed a value from the vault. While a page shows such a document, or while a
+  person step is open, a route with a body of its own is refused whatever its pattern, since it
+  can answer any request that page makes; only a pattern that can match no http(s) address (such
+  as `*.js`) is added. For the rest of the server's life it is refused when its pattern can match
+  an address of a site a value went into (the same scheme and site, any subdomain or port; the
+  site is the host's last two labels, its last label under a special-use name such as `localhost`
+  or `.test`, or the whole address for an IP, so a name under `co.uk` counts as all of `co.uk`),
+  in any browser context. The pattern is matched as Playwright matches a route's glob, so `**/*`
+  and `**` count, and one that cannot be read that way counts as matching everything. The same
+  holds for a route asked for in a batch or a replay. A route with a `status` alone, which answers
+  with an empty body, and one that only changes request headers, which passes the request on to
+  the site, are added as before. The other way round, `browser_login` fills no page while a route
+  the agent added is active, and `browser_request_human` starts no step while a route with a body
+  of its own that can match an http(s) address is active; each refusal names the patterns to
+  remove with `browser_unroute`. `browser_request_human` does not refuse a page of an origin where
+  a script of the agent ran, or that loaded something while a route of the agent was active,
+  counted as `browser_login` counts it (an about:blank window with the page that opened it, a
+  browser context watched only after a route was active, and every page once an origin could not
+  be read or while a script of the agent still runs). The step says so instead: to the person in
+  the live view and to the agent in the result, both drawn by turno, and on the page's banner
+  while the page shows it. The notice follows the page the step opens on, read again once the
+  calls that started before the step have ended, so a script that ran there before the step held
+  the browser counts. To avoid that, use another identity, or restart the server before a person
+  step on such an origin.
 - **Password fields typed by anyone.** The value of a password or one-time code field (by
   type, `autocomplete` or a name like `otp`) is masked as `[sensitive field]` in every page
   snapshot, also in the snapshot files written to the workspace, and joins the redactor,
