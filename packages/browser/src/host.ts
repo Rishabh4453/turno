@@ -108,12 +108,13 @@ import {
   hostPatterns,
   policyEngineClash,
   policyRefusal,
+  privateFileRefusal,
 } from "./policy.js";
 import { NavigationGuard } from "./policy-guard.js";
 import { FlowRecorder, type PendingStep } from "./recorder.js";
 import { Recording, tracesTmpDir } from "./recordings.js";
 import { Redactor, redactStream, SCRIPT_TOOLS, VaultGuard } from "./redact.js";
-import { AgentCode, type ScriptCall, codeUrlRefusal, ownBody } from "./agent-code.js";
+import { AgentCode, type ScriptCall, codeUrlRefusal, ownBody, scriptOriginsFile } from "./agent-code.js";
 import { UrlMask } from "./url-mask.js";
 import { StorageGuard } from "./storage-guard.js";
 import { type SystemProxy, systemProxy } from "./system-proxy.js";
@@ -1125,6 +1126,14 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       for (const page of launched.context.pages()) mask(page);
       launched.context.on("page", mask);
       this.host.agentCode.userBrowser = launched.userBrowser === true;
+      // An identity's own Chrome profile keeps what a script left for a site across restarts, so
+      // the origins a script of the agent reached are kept with the identity too.
+      const keeper = this.host.identity;
+      if (keeper && launched.engine === "chrome" && !launched.userBrowser)
+        this.host.agentCode.persistTo(
+          scriptOriginsFile(keeper.id, keeper.env),
+          (origin) => `${names().identity("clear-site", keeper.id)} ${origin}`,
+        );
       this.host.agentCode.watch(launched.context);
       try {
         await backend.initialize(clientInfo);
@@ -1714,8 +1723,11 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     // A URL that runs code is no navigation; a data: document only with a policy (`agent-code.ts`).
     const code = codeUrlRefusal(name, args, disabledTools(policy).has("browser_evaluate"));
     if (code) return code;
+    // With or without a policy: no file argument reaches turno's own folders.
+    const file = privateFileRefusal(name, args, this.info().cwd, identity?.env ?? process.env);
+    if (file) return file;
     if (!policy || !identity) return undefined;
-    return policyRefusal({ id: identity.id, policy, cwd: this.info().cwd, env: identity.env }, name, args);
+    return policyRefusal({ id: identity.id, policy }, name, args);
   }
 
   /**
