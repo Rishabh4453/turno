@@ -354,20 +354,25 @@ export class AgentCode {
    * a script of the agent still runs; every origin counts; or the page is in a context first watched after a route of the agent was
    * active; or a frame's origin, by URL or by its own security origin (an about:blank window
    * counts with the page that opened it), is one a script ran on or that loaded something while a
-   * route was active. A frame that goes away while it is read counts. Changes nothing.
+   * route was active. A frame that goes away while it is read counts. `"unknown"` when it counts
+   * only because the origins this identity keeps on disk cannot be read (an origin a script of
+   * this server reached is still `"ran"`), `"ran"` for any other reason, and false when it does
+   * not. Changes nothing.
    */
-  async scriptCountsOn(page: Page): Promise<boolean> {
+  async scriptCountsOn(page: Page): Promise<ScriptCount | false> {
     await Promise.allSettled([...this.ending]);
     await Promise.all([...this.reads]);
     // A script still running (its call may be answered already) may reach any page.
-    if (this.running.size > 0) return true;
-    if (this.everywhere !== undefined) return true;
+    if (this.running.size > 0) return "ran";
+    if (this.everywhere !== undefined && this.everywhere !== "kept") return "ran";
     const watched = this.contexts.get(page.context());
-    if (this.routedOnce && (!watched || watched.blind)) return true;
-    if (this.origins.size === 0) return false;
-    if (urlOrigins(page).some((origin) => this.origins.has(origin))) return true;
+    if (this.routedOnce && (!watched || watched.blind)) return "ran";
+    // An origin a script of this server reached is known even when the kept ones cannot be read.
+    const unknown = this.everywhere === "kept" ? "unknown" : false;
+    if (this.origins.size === 0) return unknown;
+    if (urlOrigins(page).some((origin) => this.origins.has(origin))) return "ran";
     const found = await securityOrigins(page, "gone");
-    return found === undefined || found.some((origin) => this.origins.has(origin));
+    return found === undefined || found.some((origin) => this.origins.has(origin)) ? "ran" : unknown;
   }
 
   /** A session added a route with a body of its own (`ownBody`): `bodyRouteRefusal` names it. */
@@ -485,6 +490,12 @@ export class AgentCode {
     return [...this.routes.values()].some((own) => own.size > 0);
   }
 }
+
+/**
+ * Why a script of the agent counts on a page (`AgentCode.scriptCountsOn`): `"unknown"` when the
+ * origins the identity keeps on disk cannot be read, so every origin counts; `"ran"` otherwise.
+ */
+export type ScriptCount = "ran" | "unknown";
 
 /** Where an identity keeps the origins a script of the agent reached (`AgentCode.persistTo`). */
 export function scriptOriginsFile(id: string, env: NodeJS.ProcessEnv = process.env): string {
