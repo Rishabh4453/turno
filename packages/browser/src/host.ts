@@ -98,7 +98,7 @@ import { PageActivity } from "./page-activity.js";
 import { pageScriptsOn } from "./page-script-tool.js";
 import { names } from "./names.js";
 import { NETWORK_TOOLS, redactNetworkText } from "./network-redact.js";
-import { missingResponse } from "./network-response.js";
+import { finishedRequests, missingResponse, unreadableBody } from "./network-response.js";
 import { type PasskeyNote, type PasskeyProbe, PasskeyWatch, createPasskeyProbe } from "./passkey.js";
 import { skipInjectRoute } from "./patchright.js";
 import {
@@ -1135,6 +1135,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
           (origin) => `${names().identity("clear-site", keeper.id)} ${origin}`,
         );
       this.host.agentCode.watch(launched.context);
+      // From the first request on, for every backend and view on this context (`unreadableBody`).
+      finishedRequests(launched.context);
       try {
         await backend.initialize(clientInfo);
         this.hookUpstream(backend, launched.context, launched.engine);
@@ -1933,6 +1935,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     };
     const storage = this.host.storage;
     storage.patchRestore(browserContext);
+    // Requests whose response body has ended, or that failed: a body not in here is still arriving.
+    const finished = finishedRequests(browserContext);
     const page = () => context.currentTab()?.page;
     // The adaptive wait after an action (`action-wait.ts`) needs patchright's utility world:
     // Camoufox runs on stock Playwright and Lightpanda has no rendering, so they keep upstream's.
@@ -1967,7 +1971,9 @@ class SessionBackend extends EventEmitter implements ServerBackend {
         callArgs = unmasked.args;
       }
       if (name === "browser_network_request") {
-        const missing = await missingResponse(context.currentTab(), args);
+        const missing =
+          (await missingResponse(context.currentTab(), args)) ??
+          (await unreadableBody(context.currentTab(), args, finished));
         if (missing) return errorResult(missing, json);
       }
       // A file the call writes is redacted as it is written: the values must be known before.
