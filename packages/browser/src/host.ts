@@ -1536,13 +1536,20 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     return undefined;
   }
 
-  /** A wait for a dialog in `page`'s tab family (`tab-titles.ts`): at once when one shows now. */
-  private familyDialog(page: Page): FamilyDialogWait {
-    if (this.dialogIn(page)) return { shown: Promise.resolve(), stop: () => {} };
+  /**
+   * A wait for a dialog in `page`'s tab family (`tab-titles.ts`): at once when one shows now.
+   * `others`: only a dialog of another page of the family counts, not one of `page` itself.
+   */
+  private familyDialog(page: Page, others = false): FamilyDialogWait {
+    const counts = (p: Page) => this.family(p, page) && !(others && p === page);
+    const now = others
+      ? [...this.dialogPages].some((p) => !p.isClosed() && counts(p))
+      : this.dialogIn(page) !== undefined;
+    if (now) return { shown: Promise.resolve(), stop: () => {} };
     let listener: ((p: Page) => void) | undefined;
     const shown = new Promise<void>((resolve) => {
       listener = (p) => {
-        if (this.family(p, page)) resolve();
+        if (counts(p)) resolve();
       };
       this.dialogListeners.add(listener);
     });
@@ -1937,11 +1944,15 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       for (const tab of context.tabs()) {
         installFamilyTitleRace(tab, (p) => this.familyDialog(p));
         if (adaptive)
-          installAdaptiveWait(tab, (report) => {
-            const list = waits.get(tab.page);
-            if (list) list.push(report);
-            else waits.set(tab.page, [report]);
-          });
+          installAdaptiveWait(
+            tab,
+            (report) => {
+              const list = waits.get(tab.page);
+              if (list) list.push(report);
+              else waits.set(tab.page, [report]);
+            },
+            () => this.dialogIn(tab.page) !== undefined,
+          );
       }
       const json = !!(args._meta as { json?: boolean } | undefined)?.json;
       const acting = context.currentTab()?.page;
@@ -3148,9 +3159,30 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       page: async () => {
         const page = current();
         if (!page) return undefined;
-        return { url: page.url(), title: await page.title().catch(() => "") };
+        // A dialog in another page of the tab's family holds this page's scripts, the one that
+        // reads its title too. Upstream reports a dialog of the tab itself in the step's result.
+        const held = () => {
+          const shown = this.dialogIn(page);
+          return shown && shown !== page
+            ? { url: page.url(), title: "", heldBy: { url: shown.url(), dialogs: this.openDialogs.get(shown) ?? [] } }
+            : undefined;
+        };
+        const now = held();
+        if (now) return now;
+        // One that opens while the title is read ends the read.
+        const wait = this.familyDialog(page, true);
+        try {
+          const title = await Promise.race([page.title().catch(() => ""), wait.shown.then(() => undefined)]);
+          return title === undefined ? (held() ?? { url: page.url(), title: "" }) : { url: page.url(), title };
+        } finally {
+          wait.stop();
+        }
       },
       currentPage: current,
+      familyDialog: () => {
+        const page = current();
+        return page ? this.familyDialog(page, true) : undefined;
+      },
     };
   }
 
