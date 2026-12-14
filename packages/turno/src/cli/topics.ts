@@ -30,6 +30,11 @@ const ENVIRONMENT: readonly { title: string; rows: readonly (readonly [string, s
         "the Chrome program on Linux, for turno open (default: google-chrome, google-chrome-stable, chromium or chromium-browser on PATH)",
       ],
       [
+        "TURNO_ORCA",
+        "the Orca program turno rotate types into sessions with (default: ORCA_CLI_COMMAND, else orca-ide on Linux and orca elsewhere)",
+      ],
+      ["TURNO_TMUX", "the tmux program turno rotate types into sessions with (default: tmux)"],
+      [
         "TURNO_OPENING",
         "set by turno open for the xdg-open or open it starts; a turno open that finds it refuses, so a link cannot loop (launchers clear it)",
       ],
@@ -124,6 +129,10 @@ const ENVIRONMENT: readonly { title: string; rows: readonly (readonly [string, s
       ["TURNO_SESSION_CWD_B64", "the agent's folder (base64url), sent to the gateway"],
       ["TURNO_MCPD_TOKEN", "the profile's gateway token, for agents that read headers from the environment"],
       ["TURNO_MCPD_SERVICE", "set by the mcpd service file (LaunchAgent or systemd unit)"],
+      [
+        "TURNO_ROTATE_SERVICE",
+        "set by the rotate service file (LaunchAgent or systemd unit): turno rotate watch keeps waiting while rotate is off",
+      ],
       [
         "TURNO_BROWSER_PROMPTED_PARAMS",
         "set by turno browser replay for the server it starts: the parameters typed at its hidden prompt",
