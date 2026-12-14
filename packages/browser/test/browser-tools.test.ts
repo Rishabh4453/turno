@@ -185,6 +185,9 @@ async function site(): Promise<{
   const pages: Record<string, string> = {
     "/plain": "<title>plain</title><p>plain page</p>",
     "/workers": `<title>workers</title><script>new Worker("/static/worker.js"); new SharedWorker("/static/shared.js");</script>`,
+    // A password the page puts in its field after it loaded, so the navigation's snapshot did not
+    // read it. The tests wait 2.5 s without a snapshot, which would read it before the script.
+    "/late-password": `<title>password</title><input id="password" type="password"><script>setTimeout(() => { document.querySelector('#password').value = 'late-password-' + (new URLSearchParams(location.search).get('n') ?? '7391'); }, 1500);</script>`,
     "/a": "<title>page A</title><h1>Page A</h1>",
     "/b": "<title>page B</title><h1>Page B</h1>",
     // A page that opens a window 3.5 s after it loads, when the tool call that loaded it is
@@ -445,6 +448,58 @@ describe.skipIf(reason !== undefined)(
       });
       expect(payload.error).toMatch(/^ELEMENT_COVERED: Could not click button "Save" .* covers it/);
     }, 60_000);
+
+    it("redacts a field's value a script returns as the page opens a dialog, in a batch too", async () => {
+      // Without recordings the fields were read only after the call, which the dialog skips. Since
+      // the storage read withholds a script's result while a dialog holds the page, this mostly
+      // guards that the value never shows, withheld or masked, on all three script paths.
+      writeIdentitySettings("redact-dialog", { record: { flows: false, traces: false, screenshots: false } }, sb.env);
+      sb.env.TURNO_BROWSER_PAGE_SCRIPTS = "on";
+      const client = await start("redact-dialog");
+      const web = await site();
+      onTestFinished(() => web.close());
+      const script =
+        "() => { const value = document.querySelector('#password').value; setTimeout(() => alert('hold'), 0); return value; }";
+      for (const [n, run] of [
+        ["7391", () => client.callTool({ name: "browser_evaluate", arguments: { function: script } })],
+        ["6513", () => client.callTool({ name: "browser_evaluate_page", arguments: { function: script } })],
+        [
+          "8402",
+          () =>
+            client.callTool({
+              name: "browser_batch",
+              arguments: { actions: [{ tool: "browser_evaluate", arguments: { function: script } }] },
+            }),
+        ],
+      ] as const) {
+        // The value comes after the navigation's snapshot, so nothing read it before the script.
+        const loaded = await call(client, "browser_navigate", { url: `${web.url}/late-password?n=${n}` });
+        expect(loaded).not.toContain("[sensitive field]");
+        await sleep(2500);
+        const out = textOf(await run());
+        expect(out).not.toContain(`late-password-${n}`);
+        expect(out).toMatch(/\[sensitive field\]|its result is not shown/);
+        // The dialog was open when the call ended (`call` fails on a call that errs).
+        await call(client, "browser_handle_dialog", { accept: true });
+      }
+    }, 45_000);
+
+    it("redacts a field's value a script changes and returns in the same call", async () => {
+      const client = await start("redact-changed");
+      const web = await site();
+      onTestFinished(() => web.close());
+      await call(client, "browser_navigate", { url: `${web.url}/late-password` });
+      await sleep(2500);
+      // The read before the call knows the old value; the one after it learns the new one.
+      const ran = await client.callTool({
+        name: "browser_run_code_unsafe",
+        arguments: {
+          code: "async (page) => page.$eval('#password', (e) => { e.value = [...e.value].reverse().join(''); return e.value; })",
+        },
+      });
+      expect(textOf(ran)).not.toContain("1937-drowssap-etal");
+      expect(textOf(ran)).toContain("[sensitive field]");
+    }, 30_000);
 
     it("answers a click that was done as done, and clicks a target that never stops moving", async () => {
       const web = await site();
