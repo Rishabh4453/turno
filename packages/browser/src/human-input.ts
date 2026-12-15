@@ -168,6 +168,30 @@ const offKeyboard = (key: string) =>
   [...new Intl.Segmenter().segment(key)].length === 1;
 
 /**
+ * Runs in the page: what has the focus when it does not take text (`div#menu`, `the page`), or
+ * null when it does, or when it is in a frame or a closed shadow root the page cannot read.
+ */
+function notTakingText(): string | null {
+  let el = document.activeElement;
+  for (;;) {
+    const inner = el?.shadowRoot?.activeElement ?? (el as HTMLIFrameElement | null)?.contentDocument?.activeElement;
+    if (!inner) break;
+    el = inner;
+  }
+  if (!el || el.tagName === "IFRAME" || (el as HTMLElement).isContentEditable) return null;
+  if (el === el.ownerDocument.body || el === el.ownerDocument.documentElement) return "the page";
+  // The focus is in a closed shadow root the page cannot read: a custom element may keep one, and
+  // a div or a span with no tabindex takes the focus only through one.
+  const host = /^(DIV|SPAN|P|SECTION|ARTICLE|ASIDE|MAIN|NAV|HEADER|FOOTER|BLOCKQUOTE|H[1-6])$/;
+  if (el.tagName.includes("-") || (host.test(el.tagName) && !el.hasAttribute("tabindex"))) return null;
+  // By tag and `type`, not instanceof: a field in a frame is built by that frame's constructors.
+  const text = ["text", "search", "url", "tel", "email", "password"];
+  const field = el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && text.includes((el as HTMLInputElement).type));
+  if (field && !(el as HTMLInputElement).readOnly && !(el as HTMLInputElement).disabled) return null;
+  return `${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : ""}`;
+}
+
+/**
  * What a type action needs to know about its element, and the hints the typing budget decides
  * on (`isSearchField`). Runs in the page's isolated world and only reads.
  */
@@ -793,8 +817,16 @@ export class HumanInput {
     const keyboard = page.keyboard;
     return overlay(keyboard, {
       press: async (key: string, options?: { delay?: number }) => {
-        // As typing does: no key to press for it, so it goes in like an IME commit.
-        if (offKeyboard(key)) return await keyboard.insertText(key);
+        // As typing does: no key to press for it, so it goes in like an IME commit. Only a text field
+        // takes that: anywhere else the browser drops it without an event or an error.
+        if (offKeyboard(key)) {
+          const focused = await page.evaluate(notTakingText);
+          if (focused)
+            throw new Error(
+              `Nothing was typed: "${key}" has no key on the keyboard, so it goes in as text, and ${focused === "the page" ? "no element" : focused} has the focus, which takes no text. Click a text field first, or use browser_type on it.`,
+            );
+          return await keyboard.insertText(key);
+        }
         const l = this.levelFor(page);
         if (l === "off") return await keyboard.press(key, options);
         await keyboard.press(key, { ...options, delay: options?.delay ?? keyHold(l, this.rng) });
