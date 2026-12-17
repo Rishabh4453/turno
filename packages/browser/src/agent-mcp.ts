@@ -111,6 +111,8 @@ export interface McpEntry {
   file: string;
   command?: string;
   args?: string[];
+  /** Its environment's string values, as the config sets them. */
+  env?: Record<string, string>;
   /** A value that tells what it runs could not be read (a Codex array over several lines). */
   unread?: true;
 }
@@ -238,7 +240,8 @@ function tomlInline(text: string): Record<string, unknown> | undefined {
   for (const part of splitTop(t.slice(1, -1), ",")) {
     const pair = tomlPair(part);
     const key = pair && tomlKey(pair[0]);
-    if (key?.length === 1) out[key[0]!] = tomlValue(pair![1]);
+    // A server written inline may nest its env: `{ command = "...", env = { K = "v" } }`.
+    if (key?.length === 1) out[key[0]!] = pair![1].trim().startsWith("{") ? tomlInline(pair![1]) : tomlValue(pair![1]);
   }
   return out;
 }
@@ -280,8 +283,11 @@ function tomlServers(text: string): { servers: Map<string, Record<string, unknow
       if (!inline || RUN_KEYS.some((k) => k in inline && inline[k] === undefined)) unread.add(path[1]!);
       Object.assign(entry, inline);
     } else if (path.length === 3) {
-      entry[path[2]!] = tomlValue(value);
+      entry[path[2]!] = path[2] === "env" ? tomlInline(value) : tomlValue(value);
       if (RUN_KEYS.includes(path[2]!) && entry[path[2]!] === undefined) unread.add(path[1]!);
+    } else if (path.length === 4 && path[2] === "env") {
+      // `[mcp_servers.<name>.env]` or `env.<KEY> = ...`.
+      entry.env = { ...(isObject(entry.env) ? entry.env : {}), [path[3]!]: tomlValue(value) };
     }
   }
   return { servers: out, unread };
@@ -304,12 +310,16 @@ export function agentServers(agent: McpAgent, env: NodeJS.ProcessEnv, file = AGE
   const entry = (server: string, e: unknown): McpEntry => {
     const o = isObject(e) ? e : {};
     const args = stringList(o.args);
+    const env = isObject(o.env)
+      ? Object.entries(o.env).filter((e): e is [string, string] => typeof e[1] === "string")
+      : [];
     return {
       agent,
       server,
       file,
       ...(typeof o.command === "string" ? { command: o.command } : {}),
       ...(args ? { args } : {}),
+      ...(env.length ? { env: Object.fromEntries(env) } : {}),
     };
   };
   if (info.format === "toml") {
