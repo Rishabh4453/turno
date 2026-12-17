@@ -13,6 +13,7 @@ import { type VaultAccess, loginTool } from "./login-tool.js";
 import { pageScriptTool } from "./page-script-tool.js";
 import { passkeyRegisterTool } from "./passkey-register.js";
 import { readTool } from "./read-tool.js";
+import { type SaveAccess, savePageTool } from "./save-page.js";
 import { type FlowRecorder, recordTool } from "./recorder.js";
 import { flowsTool, replayTool } from "./replay.js";
 import {
@@ -117,6 +118,7 @@ interface TurnoToolContext {
   /** What the server's environment offers natural language actions, resolved when it started. */
   actFallback?: ActFallback;
   capture?: CaptureAccess; // set by the host for browser_capture
+  save?: SaveAccess; // set by the host for browser_save_page
   /** Runs a person step on the session's tab (`browser_request_human`); set by the host for it. */
   human?: (params: Record<string, unknown>) => Promise<ToolResult>;
 }
@@ -151,6 +153,7 @@ export const TURNO_TOOLS: readonly TurnoTool[] = [
   flowsTool(),
   requestHumanTool(),
   captureTool(),
+  savePageTool(),
 ];
 
 /** The natural language action tools, listed when `act-chain.ts` finds a model for them. */

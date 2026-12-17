@@ -110,6 +110,14 @@ A file the agent names is written in the agent's folder or the output folder: a 
 or whose folder leads elsewhere through one, is refused. On Windows the check runs, but opening the
 file follows links.
 
+### Saving a page
+
+`browser_save_page` saves the current tab into one new folder of the output folder,
+`page-<time>[-<label>]`: `screenshot.png` (the whole page with `fullPage`), `page.html`, masked as
+a result is (after a new read of the cookies and storage), and `page.pdf` (Chromium only, with the
+server's `pdf` capability). The screenshot and the PDF are not masked: they show what the page
+shows, a typed value included, and the PDF's text can be copied. The policy's `save` feature turns it off.
+
 ## Actions
 
 turno adds `browser_batch` to the browser tools: it runs several actions (`browser_type`,
