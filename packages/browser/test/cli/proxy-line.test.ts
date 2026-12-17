@@ -36,6 +36,9 @@ async function set(args: string[], answer: string, tty = true) {
 
 describe("set --proxy", () => {
   it("splits a line: the last @ ends the sign-in, the first : ends the user name, http:// by default", () => {
+    // Without an @, a host:port: one with a dot, an address or localhost; a one-word host is not guessed.
+    for (const line of ["127.0.0.1:3128", "[::1]:3128", "localhost:3128", "socks5://proxy.example.com"])
+      expect(parseProxyLine(line).server).toMatch(/^[a-z0-9]+:\/\/[^@]+$/);
     const server = "http://proxy.example.com:8080";
     expect(parseProxyLine(`alice:${PASS}@proxy.example.com:8080`)).toEqual({
       server,
@@ -44,7 +47,13 @@ describe("set --proxy", () => {
     });
     expect(parseProxyLine("https://proxy.example.com:443")).toEqual({ server: "https://proxy.example.com:443" });
     // Other shapes may hold a password: refused without repeating any of the line.
-    for (const line of ["proxy.example.com:8080:alice:S3cretPw", "alice:S3cretPw", "http://alice:S3cretPw"])
+    for (const line of [
+      "proxy.example.com:8080:alice:S3cretPw",
+      "alice:S3cretPw",
+      "http://alice:S3cretPw",
+      "alice:12345",
+      "alice:S3cretPw@proxy.example.com:99999",
+    ])
       expect(() => parseProxyLine(line)).toThrow(/^(?!.*(S3cret|alice)).*reads another way/);
   });
 
@@ -78,5 +87,25 @@ describe("set --proxy", () => {
     ])
       await expect(set(args, shaped)).rejects.toThrow(/^(?!.*S3cret).*reads another way/);
     expect(store.services()).toEqual([]);
+  });
+
+  it("refuses every proxy flag in an agent session, the password unasked and nothing written", async () => {
+    const before = readFileSync(api.identitySettingsPath("net", sb.env), "utf8");
+    sb.env.CLAUDECODE = "1";
+    for (const args of [
+      ["--proxy", "alice@proxy.example.com:8080"],
+      ["--proxy-server", "http://proxy.example.com:8080"],
+      ["--proxy-username", "alice"],
+      ["--proxy-password", "keychain:other"],
+      ["--no-proxy"],
+    ])
+      await expect(set(args, PASS)).rejects.toThrow(/--proxy, --proxy-server, .*not in an agent session/);
+    // `add` on an existing identity, or a new one, the same.
+    for (const id of ["net", "fresh"])
+      await expect(
+        cli(api).run("add", [id, "--proxy-server", "http://p.example.com:8080"], fakeIo(sb.env)),
+      ).rejects.toThrow(/not in an agent session/);
+    expect(api.identityExists("fresh", sb.env)).toBe(false);
+    expect([readFileSync(api.identitySettingsPath("net", sb.env), "utf8"), store.services()]).toEqual([before, []]);
   });
 });
