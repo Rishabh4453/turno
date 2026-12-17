@@ -425,6 +425,7 @@ const FIELDS_BEFORE = "the read of the page's fields before the call";
  * watchdog answered, still running, does not write over the next call's part.
  */
 const calls = new AsyncLocalStorage<{
+  started: number;
   limit?: ScriptLimit;
   part?: string;
   dialogCutoff?: ReturnType<typeof dialogRecheck>;
@@ -892,10 +893,10 @@ class SessionBackend extends EventEmitter implements ServerBackend {
   /** The targets of those whose opener Chrome did not report, linked to one another (`related`). */
   private readonly unopened = new Set<string>();
   /**
-   * Each page target's opener as Chrome reported it when the target was created: once that opener
-   * closes, Chrome reports none for the page (a tab that opens a window and closes at once).
+   * Popup targets as Chrome reported them at creation, before Playwright publishes the page.
+   * The opener is kept because Chrome may stop reporting it once the opener closes.
    */
-  private readonly created = new Map<string, string>();
+  private readonly created = new Map<string, { opener: string; at: number; closed?: boolean }>();
   /** Pages of a Chromium browser, whose protocol says whether a popup still reaches its opener. */
   private readonly chromiumPages = new WeakSet<Page>();
   /** Called each time a page opens a dialog (the call watchdog listens while a call runs). */
@@ -1697,7 +1698,10 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     const shown = (page: Page | undefined) => (page ? this.dialogIn(page) : undefined);
     const shows = (page: Page | undefined) => shown(page) !== undefined;
     const dialog = () => callPage && this.openDialogs.get(shown(callPage) ?? callPage)?.[0];
-    const state = typeof limit === "number" ? {} : { limit, dialogCutoff: dialogRecheck(dialog) };
+    const state = {
+      started: performance.now(),
+      ...(typeof limit === "number" ? {} : { limit, dialogCutoff: dialogRecheck(dialog) }),
+    };
     void this.currentPageOf(key)
       .then((page) => {
         callPage = page;
@@ -1995,6 +1999,19 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       );
     },
     blankOrigin: (frame) => this.host.guard.blankOrigin(frame),
+    writable: (page) => this.chromiumPages.has(page),
+    openedSince: (page, started) => {
+      const id = this.targetOf.get(page);
+      if (id) return (this.created.get(id)?.at ?? -Infinity) >= started;
+      const opener = this.openerOf.get(page);
+      const openerId = opener && this.targetOf.get(opener);
+      // A popup can close before its target can be queried. Look for its opener's closed targets.
+      return (
+        !!openerId &&
+        page.isClosed() &&
+        [...this.created.values()].some((t) => t.opener === openerId && t.closed && t.at >= started)
+      );
+    },
     dialog: (page) => (this.openDialogs.get(page) ?? []).length > 0,
   };
 
@@ -2006,7 +2023,7 @@ class SessionBackend extends EventEmitter implements ServerBackend {
     }
     this.untold.delete(page);
     this.targetOf.set(page, info.targetId);
-    const openerId = info.openerId ?? this.created.get(info.targetId);
+    const openerId = info.openerId ?? this.created.get(info.targetId)?.opener;
     this.targets.set(info.targetId, openerId);
     if (this.preexisting.has(page) && !openerId) this.unopened.add(info.targetId);
   }
@@ -2023,11 +2040,15 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       "Target.targetCreated",
       ({ targetInfo: t }: { targetInfo: { targetId: string; type: string; openerId?: string } }) => {
         if (t.type !== "page" || !t.openerId) return;
-        this.created.set(t.targetId, t.openerId);
+        this.created.set(t.targetId, { opener: t.openerId, at: performance.now() });
         // A page already told with no opener: the one reported here is the one it had.
         if (this.targets.has(t.targetId) && !this.targets.get(t.targetId)) this.targets.set(t.targetId, t.openerId);
       },
     );
+    events.on("Target.targetDestroyed", ({ targetId }: { targetId: string }) => {
+      const target = this.created.get(targetId);
+      if (target) target.closed = true;
+    });
     await cdp.send("Target.setDiscoverTargets", { discover: true }).catch(() => {});
     return cdp;
   }
@@ -2532,7 +2553,10 @@ class SessionBackend extends EventEmitter implements ServerBackend {
         const { filename: _, ...rest } = callArgs;
         callArgs = rest;
       }
-      const scope = name === "browser_evaluate" ? new ScriptStart(browserContext, page(), this.scriptGroup) : undefined;
+      const scope =
+        name === "browser_evaluate"
+          ? new ScriptStart(browserContext, page(), this.scriptGroup, calls.getStore()?.started)
+          : undefined;
       if (counted) network++;
       if (saving) state++;
       let result: ToolResult;
@@ -2540,6 +2564,7 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       // The watcher stops on every way out, as in browser_evaluate_page.
       try {
         try {
+          await scope?.writes?.ready();
           if (SCRIPT_TOOLS.has(name)) this.scriptStarted();
           result = await call(name, callArgs, signal);
         } finally {
@@ -3068,11 +3093,12 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       }
       const scope =
         name === "browser_evaluate_page" && browserContext
-          ? new ScriptStart(browserContext, scriptPage(), this.scriptGroup)
+          ? new ScriptStart(browserContext, scriptPage(), this.scriptGroup, calls.getStore()?.started)
           : undefined;
       let result: ToolResult;
       // The watcher stops on every way out, a throw before the call's promise exists included.
       try {
+        await scope?.writes?.ready();
         if (SCRIPT_TOOLS.has(name)) this.scriptStarted();
         const handled = await (pin && scriptView
           ? onPinned(pin, scriptView.backend, () => tool.handle(context, parsed.params))
