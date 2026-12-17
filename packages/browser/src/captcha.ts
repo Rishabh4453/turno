@@ -37,6 +37,12 @@ export const WIDGETS = {
     label: "hCaptcha",
   },
   turnstile: { task: "TurnstileTaskProxyless", fields: ["cf-turnstile-response"], label: "Turnstile" },
+  // Its first release names the field frc-captcha-solution, its second frc-captcha-response.
+  friendlycaptcha: {
+    task: "FriendlyCaptchaTaskProxyless",
+    fields: ["frc-captcha-solution", "frc-captcha-response"],
+    label: "Friendly Captcha",
+  },
 } as const;
 
 type WidgetKind = keyof typeof WIDGETS;
@@ -233,6 +239,7 @@ async function findWidgets(page: Page): Promise<CaptchaWidget[]> {
         ["recaptcha", ".g-recaptcha[data-sitekey]"],
         ["hcaptcha", ".h-captcha[data-sitekey]"],
         ["turnstile", ".cf-turnstile[data-sitekey]"],
+        ["friendlycaptcha", ".frc-captcha[data-sitekey]"],
       ];
       for (const [kind, selector] of declared) {
         for (const el of Array.from(document.querySelectorAll(selector))) {
@@ -282,17 +289,27 @@ async function applyToken(
   token: string,
 ): Promise<{ fields: number; callback: boolean }> {
   const fields = await page.evaluate(
-    ({ names, token }: { names: string[]; token: string }) => {
+    ({ names, token, frc }: { names: string[]; token: string; frc: boolean }) => {
+      const boxes = frc ? Array.from(document.querySelectorAll<HTMLElement>(".frc-captcha")) : [];
+      // A Friendly Captcha widget may name its field: data-solution-field-name (first release),
+      // data-form-field-name (second).
+      for (const box of boxes)
+        for (const name of [box.dataset.solutionFieldName, box.dataset.formFieldName]) if (name) names.push(name);
       let set = 0;
-      for (const name of names) {
-        for (const el of Array.from(document.querySelectorAll(`[name="${name}"], #${name}`))) {
+      for (const name of new Set(names)) {
+        for (const el of Array.from(document.querySelectorAll(`[name="${CSS.escape(name)}"], #${CSS.escape(name)}`))) {
           (el as HTMLTextAreaElement).value = token;
+          if (frc) el.setAttribute("value", token);
           set++;
         }
       }
+      // Friendly Captcha's first release draws its widget again, field included, when the form
+      // first gets focus, which would put its own placeholder over the token: a copy takes the
+      // widget's place, and the widget goes on drawing into the element it holds, now detached.
+      for (const box of boxes) box.replaceWith(box.cloneNode(true));
       return set;
     },
-    { names: [...WIDGETS[widget.kind].fields], token },
+    { names: [...WIDGETS[widget.kind].fields], token, frc: widget.kind === "friendlycaptcha" },
   );
   let callback = false;
   if (widget.callback && /^[A-Za-z_$][\w$.]*$/.test(widget.callback)) {
@@ -355,7 +372,7 @@ function solveSchema(): ToolSchema {
     name: "browser_solve_captcha",
     title: "Solve the captcha on the page",
     description: [
-      "Solve the captcha widget on the current tab (reCAPTCHA v2, hCaptcha or Turnstile) through the solver service the person configured for this browser identity, and put the token into the page.",
+      "Solve the captcha widget on the current tab (reCAPTCHA v2, hCaptcha, Turnstile or Friendly Captcha) through the solver service the person configured for this browser identity, and put the token into the page.",
       "Call it only when a captcha stands between you and a step the person asked for on their own account; then submit the form yourself, before the token expires (about two minutes).",
       "It does not answer full-page browser checks, verify-it's-you prompts or block pages: hand those to the person.",
       "The solver sees the page URL and the widget. Every use is logged in the identity's reputation log.",
@@ -401,7 +418,7 @@ export function solveCaptchaTool(): TurnoTool {
       const widget = widgets[0];
       if (!widget)
         return fail(
-          "no captcha widget this tool can answer is on the current page (reCAPTCHA v2, hCaptcha, Turnstile). A full-page browser check, a verify-it's-you prompt or a block page is for the person to handle in the window.",
+          "no captcha widget this tool can answer is on the current page (reCAPTCHA v2, hCaptcha, Turnstile, Friendly Captcha). A full-page browser check, a verify-it's-you prompt or a block page is for the person to handle in the window.",
         );
       const timeoutMs = captchaTimeoutMs(settings);
       const controller = new AbortController();
