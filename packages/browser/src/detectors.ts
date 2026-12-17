@@ -146,7 +146,7 @@ function bodyText(html: string): string {
 function markersIn(text: string): string[] {
   return [
     ...CHALLENGE_MARKERS.filter((m) => text.includes(m)),
-    ...BLOCK_VENDORS.filter((v) => v.pattern.test(text)).map((v) => v.marker),
+    ...BLOCK_VENDORS.filter((v) => !v.markup && v.pattern.test(text)).map((v) => v.marker),
   ];
 }
 
@@ -361,7 +361,9 @@ function counts(phrase: string, body: string, alerts: string, form: boolean): bo
 export function classifyChallenge(html: string): { kind: ChallengeKind; markers: string[] } | undefined {
   const title = plain(titleOf(html));
   // What a person reads: no hidden element, and no link (a link's text names where it goes).
-  const whole = stripInvisible(/<body\b[^>]*>([\s\S]*)<\/body\s*>/i.exec(html)?.[1] ?? html);
+  // A script's code goes and its tag stays: a vendor's script is known by its src.
+  const page = /<body\b[^>]*>([\s\S]*)<\/body\s*>/i.exec(html)?.[1] ?? html;
+  const whole = stripInvisible(page.replace(/<script\b([^>]*)>[\s\S]*?<\/script\s*>/gi, "<script$1>"));
   let shown = "";
   let from = 0;
   for (const e of elementsWhere(whole, (tag, attrs) => tag === "a" || isHidden(attrs))) {
@@ -382,6 +384,7 @@ export function classifyChallenge(html: string): { kind: ChallengeKind; markers:
   const asksCode = codeField(shown) && (!form || ONE_TIME_CODE_FIELD.test(shown));
   const inBody = short ? markersIn(body).filter((m) => counts(m, body, alerts, form)) : [];
   let markers = [...new Set([...markersIn(title), ...inBody])].filter((m) => asksCode || KIND_OF.get(m) !== "code");
+  if (short) markers.push(...BLOCK_VENDORS.filter((v) => v.markup && v.pattern.test(shown)).map((v) => v.marker));
   // The field alone says it only on a page of its own: next to a password a phrase must say it too.
   if (asksCode && !form && ONE_TIME_CODE_FIELD.test(shown) && !markers.some((m) => KIND_OF.get(m) === "code"))
     markers.push(CODE_FIELD_MARKER);
