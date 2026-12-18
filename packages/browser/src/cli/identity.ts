@@ -964,7 +964,8 @@ export function show(c: Ctx, id: string, args: string[], io: Io): number {
   const width = Math.max(...rows.map(([k]) => k.length));
   for (const [k, v] of rows) io.out(s.kv(k, v, width));
   io.out(s.muted("defaults (not in identity.json; decided at every launch):"));
-  for (const line of defaultLines(effective, undefined, SAID_APART)) io.out(`  ${line}`);
+  for (const line of defaultLines(effective, undefined, settings?.consent ? [...SAID_APART, "consent"] : SAID_APART))
+    io.out(`  ${personOnly(line, id)}`);
   const proxy = proxyInUse(settings, effective, io.env);
   for (const problem of exitProblems(id, settings, effective, proxy?.server, io.env)) io.out(s.note("warn", problem));
   for (const problem of problems) io.out(s.note("err", `identity.json ${problem}`));
@@ -1173,8 +1174,9 @@ Any policy turns browser_run_code_unsafe off, and allowedDomains the network too
 reads the policy when it starts.
 
 Consent (from your own terminal only; read when the server starts):
-  --consent full|off              full: the agent types one-time codes itself; vault values,
-                                  cookies and tokens stay masked. off (the default) removes it
+  --consent full|off              full: the agent types one-time codes and makes the last click
+                                  itself; vault values, cookies and tokens stay masked. off (the
+                                  default) removes it
 
 Which browser opens the profile (read at every browser start; ${b} doctor lists the installed ones):
   --browser <name|path>           chrome (the default), edge, brave, chromium, chrome-for-testing
@@ -1306,7 +1308,7 @@ export function optInNotes(c: Ctx, id: string, patch: SettingsPatch): string[] {
     );
   if (patch.consent)
     notes.push(
-      `consent full: the agent types one-time codes itself; masking of vault values, cookies and tokens stays. Meant for your own accounts. It applies from the next start of browser-${id} (${c.host.restart}); undo with --consent off.`,
+      `consent full: the agent types one-time codes and makes the last click itself; masking of vault values, cookies and tokens stays. Meant for your own accounts. It applies from the next start of browser-${id} (${c.host.restart}); undo with --consent off.`,
     );
   if (patch.policy !== undefined)
     notes.push(
@@ -1336,6 +1338,16 @@ export const AGENT_PROXY =
 export function refuseAgentProxy(p: Parsed, env: NodeJS.ProcessEnv): void {
   if (PROXY_FLAGS.some((f) => p.values[f] !== undefined) && inAgentSession(env))
     fail(`${PROXY_FLAGS.map((f) => `--${f}`).join(", ")}: ${AGENT_PROXY}`);
+}
+
+/** Settings only the person turns on, in their own terminal: their default line in show says how. */
+const PERSON_ONLY: Record<string, string> = { consent: "--consent full", typeCodes: "--type-codes" };
+
+function personOnly(line: string, id: string): string {
+  const flag = PERSON_ONLY[line.slice(0, line.indexOf(":"))];
+  return flag && line.endsWith("(default)")
+    ? `${line.slice(0, -1)}; only turno-browser set ${id} ${flag}, run in your own terminal, turns it on)`
+    : line;
 }
 
 /** `--consent full|off`: full is refused in an agent session; off removes the key, from anywhere. */
