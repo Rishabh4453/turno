@@ -102,6 +102,7 @@ import { MemoryWatch } from "./memory.js";
 import { PACKAGE_VERSION, runtimeReport } from "./runtime-stats.js";
 import { PageActivity } from "./page-activity.js";
 import { pageScriptsOn } from "./page-script-tool.js";
+import { consented } from "./consent.js";
 import { names } from "./names.js";
 import { NETWORK_TOOLS, redactNetworkText } from "./network-redact.js";
 import { CAPTURE_TOOL, type CaptureAccess, type SessionCapture, endCapture } from "./capture.js";
@@ -953,6 +954,8 @@ class SessionBackend extends EventEmitter implements ServerBackend {
       /** identity.json `policy` as the server started (`policy.ts`). */
       policy?: IdentityPolicy;
       typeCodes: boolean;
+      /** The identity's consent as the server started (`consent.ts`). */
+      consent: boolean;
       /** The identity's pace as the server started (`pace-gate.ts`). */
       pace?: PaceGate;
       /** `--engine` and `--attach`, for the engine the defaults resolve against. */
@@ -4711,6 +4714,7 @@ function hostTools(options: HostOptions) {
   const given = options.config.capabilities;
   const { config, off } = defaultCaps(options.config, atStart, options);
   const policy = options.identity ? atStart?.policy : undefined;
+  const consent = options.identity !== undefined && consented(atStart, policy);
   // The identity's pace, with the request times kept from earlier servers (`pace-gate.ts`); with
   // none, its route waits for a cool-down.
   const pace = options.identity
@@ -4767,7 +4771,8 @@ function hostTools(options: HostOptions) {
     config,
     given,
     policy,
-    typeCodes: atStart?.typeCodes === true && !policy?.disabled?.includes("type_codes"),
+    typeCodes: (atStart?.typeCodes === true || consent) && !policy?.disabled?.includes("type_codes"),
+    consent,
     offTools,
     refused,
     stock,
@@ -4839,6 +4844,7 @@ export function createHost(options: HostOptions): Host {
     guard,
     agentCode,
     typeCodes: tools.typeCodes,
+    consent: tools.consent,
     storage: new StorageGuard(redactor),
     ...(vaultRedaction ? { vaultRedaction } : {}),
     tabLocks: options.tabLocks ?? {},
