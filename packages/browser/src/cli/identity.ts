@@ -40,7 +40,14 @@ import type { CliNames, Ctx } from "./context.js";
 import { proxyLine } from "./proxy-line.js";
 import { describeGeolocation, parseGeolocation } from "../geolocation.js";
 import { inAgentSession } from "./vault-export.js";
-import { MAX_EXTENSIONS, extensionFolderProblem, extensionReport, rememberExtensions } from "../extensions.js";
+import {
+  MAX_EXTENSIONS,
+  extensionFolder,
+  extensionFolderProblem,
+  extensionReport,
+  relativeFolderProblem,
+  rememberExtensions,
+} from "../extensions.js";
 import { type ServerView, megabytes, serverViews } from "../runtime-stats.js";
 
 /** `show --json` (`turno identity show browser:<id> --json` in turno). */
@@ -1402,8 +1409,15 @@ function extensionsPatch(
     const problem = extensionFolderProblem(dir);
     if (problem) fail(problem);
   }
-  const kept = bool(p, "no-extensions") ? [] : (current ?? []).filter((d) => !drop.includes(d));
-  const next = [...new Set([...kept, ...add])];
+  // A folder already gone can still be dropped, but only by its absolute path.
+  for (const dir of drop) {
+    const problem = relativeFolderProblem(dir);
+    if (problem) fail(problem);
+  }
+  // One spelling per folder (`/a/` is `/a`), an entry stored before included.
+  const gone = drop.map((d) => extensionFolder(d));
+  const kept = bool(p, "no-extensions") ? [] : (current ?? []).map((d) => extensionFolder(d));
+  const next = [...new Set([...kept.filter((d) => !gone.includes(d)), ...add.map((d) => extensionFolder(d))])];
   return next.length ? next : null;
 }
 
