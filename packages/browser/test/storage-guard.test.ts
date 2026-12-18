@@ -1,6 +1,6 @@
 import type { BrowserContext, Frame, Page } from "patchright-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type OpenDialog, dialogRecheck } from "../src/call-watchdog.js";
+import { type OpenDialog, dialogRecheck, watchCall } from "../src/call-watchdog.js";
 import { Redactor } from "../src/redact.js";
 import { ScriptStart, StorageGuard } from "../src/storage-guard.js";
 
@@ -37,7 +37,7 @@ describe("the storage guard's read after a call", () => {
 
   it("ignores an advisory after its dialog closed", async () => {
     let open: OpenDialog | undefined = { type: "alert", message: "" };
-    const recheck = dialogRecheck(() => open);
+    const recheck = dialogRecheck(() => (open ? [open] : []));
     recheck.notice()();
     open = undefined;
     expect(await Promise.race([recheck.wait(), Promise.resolve("checked")])).toBe("checked");
@@ -168,6 +168,103 @@ function readAfter(opts: {
 
 describe("the read after a page script, in the pages of its group", () => {
   let loading: (() => void) | undefined;
+  it.each([true, false])("rechecks overlapping dialogs after the opener closes (popup open: %s)", async (popupOpen) => {
+    vi.useFakeTimers();
+    const opener: OpenDialog = { type: "alert", message: "" };
+    const popup: OpenDialog = { type: "alert", message: "" };
+    let dialogs = [opener];
+    const recheck = dialogRecheck(() => dialogs);
+    let finish!: (value: string) => void;
+    const work = new Promise<string>((resolve) => (finish = resolve));
+    let wake = () => {};
+    const answer = watchCall(
+      work,
+      5_000,
+      () => false,
+      (reason) => reason,
+      {
+        open: () => dialogs.length > 0,
+        on: (listener) => {
+          wake = listener;
+          return () => {};
+        },
+        recheckNotice: recheck.notice,
+      },
+    );
+    const notice = vi.fn();
+    void recheck.wait().then(notice);
+    await vi.advanceTimersByTimeAsync(100);
+    dialogs = [opener, popup];
+    wake();
+    await vi.advanceTimersByTimeAsync(400);
+    dialogs = popupOpen ? [popup] : [];
+    await vi.advanceTimersByTimeAsync(499);
+    expect(notice).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(notice).toHaveBeenCalledTimes(popupOpen ? 1 : 0);
+    finish("normal");
+    expect(await answer).toBe("normal");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("lets a late page's recheck finish while the person has the browser", async () => {
+    vi.useFakeTimers();
+    const own = fakePage(`${A}/`);
+    const late = fakePage(`${B}/`);
+    let addPage!: (page: Page) => void;
+    const ctx = {
+      cookies: async () => [],
+      pages: () => [own.page],
+      on: (_: string, fn: (page: Page) => void) => {
+        addPage = fn;
+      },
+      off: () => {},
+    } as unknown as BrowserContext;
+    let showDialog!: () => void;
+    const shows = new Promise<void>((resolve) => (showDialog = resolve));
+    own.page.localStorage.items = own.page.sessionStorage.items = heldPage().localStorage.items;
+    let dialog: OpenDialog | undefined;
+    const recheck = dialogRecheck(() => (dialog ? [dialog] : []));
+    const scope = new ScriptStart(ctx, own.page, {
+      recheckCutoff: recheck.wait,
+      known: async (pages) => {
+        if (pages.includes(late.page)) await new Promise((resolve) => setTimeout(resolve, 1_200));
+      },
+      related: async () => new Set<Page>(),
+      dialog: () => false,
+    });
+    const work = new StorageGuard(new Redactor())
+      .refresh(ctx, own.page, shows, scope)
+      .then((seen) => (seen.held ? "empty" : "withheld"));
+    let wake = () => {};
+    // The person has the browser for the whole call: the dialog grace never answers.
+    const answer = watchCall<string>(
+      work,
+      5_000,
+      () => true,
+      (reason) => reason,
+      {
+        open: () => !!dialog,
+        on: (listener) => {
+          wake = listener;
+          return () => {};
+        },
+        recheckNotice: recheck.notice,
+      },
+    );
+    const arrived = vi.fn();
+    void answer.then(arrived);
+    await vi.advanceTimersByTimeAsync(0);
+    addPage(late.page);
+    dialog = { type: "alert", message: "" };
+    wake();
+    showDialog();
+    await vi.advanceTimersByTimeAsync(1_199);
+    expect(arrived).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(arrived).toHaveBeenCalledExactlyOnceWith("empty");
+  });
+
   it("reads a popup of the script's origin that stays, with its own items", async () => {
     const seen = await readAfter({
       during: (open, opener) => {

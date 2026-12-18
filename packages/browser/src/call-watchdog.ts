@@ -158,23 +158,24 @@ export class ScriptLimit {
   }
 }
 
-/** A late storage recheck can use an advisory only while its dialog still shows. */
-export function dialogRecheck(open: () => OpenDialog | undefined) {
+/** A late storage recheck can use an advisory while any dialog it covers still shows. */
+export function dialogRecheck(open: () => readonly OpenDialog[]) {
   let cut!: () => void;
   const pending = () => new Promise<void>((resolve) => (cut = resolve));
   let signal = pending();
-  let warned: OpenDialog | undefined;
+  let warned: readonly OpenDialog[] | undefined;
+  const stillOpen = (dialogs: readonly OpenDialog[]) => open().some((dialog) => dialogs.includes(dialog));
   return {
     notice() {
-      const dialog = open();
+      const dialogs = open();
       return () => {
-        if (!dialog || open() !== dialog) return;
-        warned = dialog;
+        if (!stillOpen(dialogs)) return;
+        warned = dialogs;
         cut();
       };
     },
     wait() {
-      if (warned && warned !== open()) {
+      if (warned && !stillOpen(warned)) {
         warned = undefined;
         signal = pending();
       }
@@ -274,7 +275,8 @@ export async function watchCall<T>(
         clearTimeout(graceTimer);
         clearTimeout(recheckTimer);
         const notice = dialogs.recheckNotice?.();
-        recheckTimer = notice && setTimeout(notice, Math.max(0, grace - 100));
+        // Like the grace, no advisory while the person has the browser: it would cut a read the watchdog does not answer.
+        recheckTimer = notice && setTimeout(() => held() || notice(), Math.max(0, grace - 100));
         recheckTimer?.unref?.();
         graceTimer = setTimeout(() => {
           if (!dialogs.open() || held()) return;
