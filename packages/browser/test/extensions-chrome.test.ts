@@ -1,11 +1,11 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
-import { addIdentity } from "../src/identities.js";
+import { addIdentity, identityDir } from "../src/identities.js";
 import { writeIdentitySettings } from "../src/settings.js";
 import { chromeUnavailable, stopSandboxProcesses } from "./helpers/chrome.js";
 import { type Sandbox, sandbox } from "./helpers/sandbox.js";
@@ -27,8 +27,8 @@ afterEach(async () => {
 });
 
 /** Fixture: a Manifest V3 extension whose content script marks the page it runs in. */
-function markingExtension(): string {
-  const dir = join(sb.home, "marker");
+function markingExtension(name = "marker"): string {
+  const dir = join(sb.home, name);
   mkdirSync(dir, { recursive: true });
   const content_scripts = [{ matches: ["<all_urls>"], js: ["mark.js"], run_at: "document_start" }];
   writeFileSync(
@@ -39,8 +39,8 @@ function markingExtension(): string {
   return dir;
 }
 
-/** What the page at `url` says of the extension's mark, through a new server for `id`. */
-async function marked(id: string, url: string): Promise<string> {
+/** What the page at `url` says of the extension's mark, through a new server for `id`, and of `writes`. */
+async function marked(id: string, url: string, writes: string[] = []): Promise<string> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [bin, "--identity", id, "--headless"],
@@ -56,7 +56,10 @@ async function marked(id: string, url: string): Promise<string> {
   const res = opened.isError
     ? opened
     : await client.callTool({ name: "browser_evaluate", arguments: { function: read } });
-  return (res as { content: { text?: string }[] }).content.map((c) => c.text ?? "").join("\n");
+  const results = [res];
+  for (const filename of writes)
+    results.push(await client.callTool({ name: "browser_evaluate", arguments: { function: "() => 1", filename } }));
+  return results.flatMap((r) => (r as { content: { text?: string }[] }).content.map((c) => c.text ?? "")).join("\n");
 }
 
 const restart = async () => {
@@ -74,6 +77,20 @@ describe.skipIf(reason !== undefined)(
       const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
       addIdentity("own", sb.env);
       writeIdentitySettings("own", { extensions: [markingExtension()] }, sb.env);
+      addIdentity("other", sb.env);
+      writeIdentitySettings("other", { extensions: [markingExtension("theirs")] }, sb.env);
+      // One whose profile folder was deleted by hand keeps its identity.json, and its extensions.
+      addIdentity("gone", sb.env);
+      writeIdentitySettings("gone", { extensions: [markingExtension("left")] }, sb.env);
+      rmSync(identityDir("gone", sb.env), { recursive: true });
+      // A tool's file never lands in the extension's folder, directly or through a link to it.
+      symlinkSync(join(sb.home, "marker"), join(sb.home, "alias"));
+      // Another identity's extension is kept the same way.
+      const others = ["theirs/manifest.json", "left/manifest.json"];
+      const writes = await marked("own", url, ["marker/manifest.json", "alias/mark.js", ...others]);
+      expect(writes).toContain("ext=marked");
+      expect(writes.split("never reach inside an identity's own extensions")).toHaveLength(5);
+      await restart();
       expect(await marked("own", url)).toContain("ext=marked");
 
       await restart();
