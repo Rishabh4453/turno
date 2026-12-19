@@ -6,33 +6,11 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { allowed } from "./allowed-licenses.mjs";
 
 const root = new URL("..", import.meta.url).pathname;
 const FILE = join(root, "THIRD_PARTY_NOTICES.md");
 const OWN = new Set(["turno", "turno-cli", "turno-browser", "turno-fonts"]);
-
-// Licenses a dependency may carry. Anything else (GPL, AGPL, LGPL, SSPL, UNLICENSED, unknown)
-// fails the check until someone looks at it and, if it is fine, adds it here.
-const ALLOWED = new Set([
-  "MIT",
-  "ISC",
-  "Apache-2.0",
-  "BSD-2-Clause",
-  "BSD-3-Clause",
-  "0BSD",
-  "BlueOak-1.0.0",
-  "CC0-1.0",
-  "Unlicense",
-  "Python-2.0",
-]);
-
-function allowed(expr) {
-  // "(MIT OR Apache-2.0)" passes when any alternative does; "A AND B" needs both.
-  const clean = expr.replace(/[()]/g, "").trim();
-  if (clean.includes(" OR ")) return clean.split(" OR ").some((e) => allowed(e));
-  if (clean.includes(" AND ")) return clean.split(" AND ").every((e) => allowed(e));
-  return ALLOWED.has(clean);
-}
 
 const out = execFileSync("pnpm", ["licenses", "list", "--prod", "--json"], { cwd: root, encoding: "utf8" });
 const byLicense = JSON.parse(out.slice(out.indexOf("{")));
@@ -56,6 +34,12 @@ const lines = [
   "",
   "The fonts in `packages/fonts` are bundled; their licenses and attributions are in",
   "`packages/fonts/LICENSE.txt`.",
+  "",
+  "The turno-input helper (`native/turno-input`) is released as binaries, with its own",
+  "`THIRD_PARTY_LICENSES.txt`: the license texts of the Rust standard library and of every crate",
+  "linked into those binaries, written by `node scripts/crate-licenses.mjs` when the release is",
+  "built. Once a release is pinned in `packages/browser/turno-input.json`, turno-browser packs that",
+  "file next to the binaries, as `turno-input/THIRD_PARTY_LICENSES.txt`.",
   "",
   "| Package | Version | License | Homepage |",
   "|---|---|---|---|",
