@@ -95,6 +95,19 @@ function leaks(text: string, values: string[]): number {
   ).length;
 }
 
+/**
+ * The identity's flows as text once its own recording (`auto-*`) has landed: that flow is written
+ * after each call's result, and browser_flows waits for those writes. Its steps are `tools`, so a
+ * scan of a folder the last write has not reached yet fails.
+ */
+async function flowsText(client: Client, id: string, tools: string[]): Promise<string> {
+  expect((await call(client, "browser_flows")).error).toBe(false);
+  const auto = listFlows(id, sb.env).filter((f) => f.auto);
+  expect(auto.map((f) => f.name)).toEqual([expect.stringMatching(/^auto-/)]);
+  expect(readFlow(id, auto[0]!.name, sb.env).steps.map((st) => st.tool)).toEqual(tools);
+  return allText(flowsDir(id, sb.env));
+}
+
 /** Every file under a folder, as text, zips unpacked. */
 function allText(dir: string): string {
   if (!existsSync(dir)) return "";
@@ -111,7 +124,7 @@ function allText(dir: string): string {
   return out;
 }
 
-type Variant = "normal" | "moved" | "renamed" | "swapped";
+type Variant = "normal" | "moved" | "renamed" | "swapped" | "reveal";
 
 /** A sign-in page whose markup a test can change between runs; `posted` keeps form bodies. */
 async function site(): Promise<{ url: string; posted: string[]; variant: { v: Variant }; close(): Promise<void> }> {
@@ -125,7 +138,9 @@ async function site(): Promise<{ url: string; posted: string[]; variant: { v: Va
           ? `<button id="other">Log in</button>`
           : variant.v === "moved"
             ? `<div class="wrap"><span>Help</span><button id="submit-2">Sign in</button></div>`
-            : `<button id="go">Sign in</button>`;
+            : variant.v === "reveal"
+              ? `<button type="button" onclick="document.querySelector('input[name=password]').type = 'text'">Show password</button><button id="go">Sign in</button>`
+              : `<button id="go">Sign in</button>`;
     return `<title>Sign in</title><h1>Sign in</h1>
       <form method="post" action="/session">
         <label>Email <input name="email" type="email" autocomplete="username"></label>
@@ -473,11 +488,18 @@ describe.skipIf(reason !== undefined)(
         { env: sb.env },
       );
       vaultSetSubmit("rec", "confirm", { env: sb.env });
+      // The form shows the vault password only after a click on "Show password".
+      web.variant.v = "reveal";
       const client = await start("rec");
       await call(client, "browser_navigate", { url: `${web.url}/login` });
       const filled = await call(client, "browser_login", { site: "local" });
       expect(filled.error, filled.text).toBe(false);
       const snap = (await call(client, "browser_snapshot")).text;
+      const shown = await call(client, "browser_click", {
+        element: "Show password",
+        target: ref(snap, "button", "Show password"),
+      });
+      expect(shown.error, shown.text).toBe(false);
       const clicked = await call(client, "browser_click", {
         element: "Sign in",
         target: ref(snap, "button", "Sign in"),
@@ -511,17 +533,35 @@ describe.skipIf(reason !== undefined)(
       expect(rec!.discarded).toBeGreaterThanOrEqual(1);
       expect(rec!.screenshots).toBeGreaterThan(0);
       const index = JSON.parse(readFileSync(join(rec!.dir, "index.json"), "utf8")) as {
-        steps: { tool: string; screenshot?: string; note?: string }[];
+        steps: { n: number; tool: string; element?: string; screenshot?: string; note?: string }[];
       };
       const login = index.steps.find((s) => s.tool === "browser_login");
       expect(login?.screenshot).toBeUndefined();
+      // The click that showed the vault password on the held page has no shot, in the index or on disk.
+      const reveal = index.steps.find((s) => s.tool === "browser_click" && s.element === "Show password");
+      expect(reveal?.note).toMatch(/no screenshot: the page holds vault or sensitive values/);
+      expect(reveal?.screenshot).toBeUndefined();
+      const prefix = `${String(reveal!.n).padStart(3, "0")}-`;
+      expect(readdirSync(join(rec!.dir, "steps")).filter((f) => f.startsWith(prefix))).toEqual([]);
       // The refused call is no step of the recording.
       expect(index.steps.find((s) => s.tool === "browser_type")).toBeUndefined();
 
       const cache = readFileSync(actionCachePath("rec", sb.env), "utf8");
       expect(cache).toContain("Account [vault: local username]");
       expect(leaks(cache, [VAULT_PASSWORD, PASSWORD, EMAIL]), "vault values in the action cache").toBe(0);
-      const recorded = allText(recordingsDir("rec", sb.env)) + allText(flowsDir("rec", sb.env));
+      const recorded =
+        allText(recordingsDir("rec", sb.env)) +
+        (await flowsText(client, "rec", [
+          "browser_navigate",
+          "browser_login",
+          "browser_click",
+          "browser_click",
+          "browser_click",
+          "browser_navigate",
+          "browser_hover",
+          "browser_press_key",
+          "browser_navigate",
+        ]));
       expect(leaks(recorded, [VAULT_PASSWORD, PASSWORD]), "secrets in recordings or flows").toBe(0);
       expect(recorded).not.toContain(EMAIL); // the vault username was in the form only
       expect(existsSync(tracesTmpDir("rec", sb.env))).toBe(false);
@@ -557,7 +597,9 @@ describe.skipIf(reason !== undefined)(
         flag,
         expect.stringMatching(new RegExp(`^${web.url}/area/\\[masked:[\\w-]+\\]$`)),
       ]);
-      expect(allText(flowsDir("shapes", sb.env))).not.toContain(token);
+      expect(
+        await flowsText(client, "shapes", ["browser_navigate", "browser_navigate", "browser_navigate"]),
+      ).not.toContain(token);
       await client.close();
 
       // A later server never gave the token's mark: it opens the two pages and stops at the token's step.
@@ -646,7 +688,7 @@ describe.skipIf(reason !== undefined)(
       const mark = /\/area\/\[masked:[\w-]+\]$/;
       expect(step!.url).toMatch(mark);
       expect(step!.targets?.target?.fingerprint?.url).toMatch(mark);
-      expect(allText(flowsDir("tokens", sb.env))).not.toContain(token);
+      expect(await flowsText(client, "tokens", ["browser_navigate", "browser_type"])).not.toContain(token);
       const again = await call(client, "browser_replay", { flow: "token-page", params: { email: "bob@example.com" } });
       expect(again.error, again.text).toBe(false);
       await client.close();
@@ -689,7 +731,7 @@ describe.skipIf(reason !== undefined)(
       expect(steps.map((s) => s.tool)).toEqual(["browser_navigate", "browser_type"]);
       expect(steps[0]!.args.url).toMatch(mark);
       expect(steps[1]!.url).toMatch(mark);
-      expect(allText(flowsDir("vault-path", sb.env))).not.toContain(username);
+      expect(await flowsText(client, "vault-path", ["browser_navigate", "browser_type"])).not.toContain(username);
 
       // The navigation stops: the browser does not open the mark as an address.
       expect((await call(client, "browser_navigate", { url: `${web.url}/login` })).error).toBe(false);

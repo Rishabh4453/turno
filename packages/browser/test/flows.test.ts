@@ -1,6 +1,6 @@
-import { existsSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type Flow,
   describeStep,
@@ -9,15 +9,18 @@ import {
   flowFormat,
   flowProblems,
   flowsDir,
+  flowsWritten,
   listFlows,
   readFlow,
   removeFlow,
   resolveParams,
   rotateAutoFlows,
   writeFlow,
+  writeFlowLater,
 } from "../src/flows.js";
 import { addIdentity, removeIdentity } from "../src/identities.js";
 import { type Sandbox, sandbox, expectMode } from "./helpers/sandbox.js";
+import { dropWrites, flushWritesNow, writeLater, writesSettled } from "../src/write-queue.js";
 
 /** Flow files: format, parameters, storage per identity. */
 
@@ -160,5 +163,86 @@ describe("parameters", () => {
   it("describes a step without its values", () => {
     expect(describeStep(flow("d").steps[1]!)).toBe("browser_type Email with {email}");
     expect(describeStep({ tool: "browser_login", args: { site: "mail" } })).toBe('browser_login site "mail"');
+  });
+});
+
+describe("writes after the result", () => {
+  it("logs a write that fails, and still lands the next write of the file", async () => {
+    const logged: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      logged.push(String(chunk));
+      return true;
+    });
+    try {
+      const blocker = join(sb.home, "not-a-dir");
+      writeFileSync(blocker, "");
+      const file = join(blocker, "cache.json");
+      writeLater(file, "first\n");
+      await writesSettled();
+      expect(logged.join("")).toContain(file);
+      rmSync(blocker);
+      writeLater(file, "second\n");
+      writeLater(file, "third\n");
+      await writesSettled();
+      expect(readFileSync(file, "utf8")).toBe("third\n");
+      expectMode(file, 0o600);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("writes after the result, queued behind one another", () => {
+  it("collapses the writes asked for while one is under way into one with the latest text", async () => {
+    const file = join(sb.home, "queue", "cache.json");
+    const seen: string[] = [];
+    const tidy = (n: string) => () => seen.push(`${n}: ${readFileSync(file, "utf8")}`);
+    writeLater(file, "1\n", tidy("1"));
+    // The first write is under way: the next two wait behind it, as one.
+    await Promise.resolve();
+    writeLater(file, "2\n", tidy("2"));
+    writeLater(file, "3\n", tidy("3"));
+    await writesSettled();
+    expect(seen).toEqual(["1: 1\n", "2: 3\n", "3: 3\n"]);
+  });
+
+  it("writes what has not landed at once when the process exits, but not a write dropped before", async () => {
+    const kept = join(sb.home, "exit", "kept.json");
+    const dropped = join(sb.home, "exit", "dropped.json");
+    writeLater(kept, "kept\n");
+    writeLater(dropped, "dropped\n");
+    dropWrites(dropped);
+    // What the exit handler runs: nothing of the queue has landed yet.
+    flushWritesNow();
+    expect(readFileSync(kept, "utf8")).toBe("kept\n");
+    expectMode(kept, 0o600);
+    expect(existsSync(dropped)).toBe(false);
+    await writesSettled();
+    expect(readFileSync(kept, "utf8")).toBe("kept\n");
+    expect(existsSync(dropped)).toBe(false);
+  });
+
+  it("leaves no folder behind when the files under it are removed while a write makes it", async () => {
+    const dir = join(sb.home, "flows-of-gone");
+    writeLater(join(dir, "auto-1.json"), "{}\n");
+    // The removal comes while the write's folder is being made.
+    await Promise.resolve();
+    dropWrites(dir);
+    rmSync(dir, { recursive: true, force: true });
+    await writesSettled();
+    expect(existsSync(dir)).toBe(false);
+  });
+});
+
+describe("a flow written after the result", () => {
+  it("is read once its pending write lands, and a removal is never written back", async () => {
+    writeFlow("work", flow("auto-1"), sb.env);
+    writeFlowLater("work", flow("auto-1", { description: "two steps" }), sb.env);
+    await flowsWritten("work", sb.env, "auto-1");
+    expect(readFlow("work", "auto-1", sb.env).description).toBe("two steps");
+    writeFlowLater("work", flow("auto-1", { description: "three steps" }), sb.env);
+    expect(removeFlow("work", "auto-1", sb.env)).toBe(true);
+    await writesSettled();
+    expect(existsSync(flowPath("work", "auto-1", sb.env))).toBe(false);
   });
 });

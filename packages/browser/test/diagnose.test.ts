@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Page } from "patchright-core";
+import { errorCode } from "../src/batch.js";
 import {
   type Diagnosis,
   actionUnfinished,
@@ -355,6 +356,89 @@ describe("resolveFailure", () => {
       true,
     );
     expect(JSON.parse(textOf(json))).toEqual({ result: expect.stringMatching(/^The click was done\./) });
+  });
+
+  it("does not call a click that stalled while it was being sent unstable or covered, and does not click again", async () => {
+    // As Playwright logged it on a busy machine: every check passed, and the click never finished.
+    const STALLED = `TimeoutError: locator.click: Timeout 4977ms exceeded.
+Call log:
+\u001b[2m  - waiting for locator('aria-ref=f1e20')\u001b[22m
+\u001b[2m    - locator resolved to <a target="_blank" href="/tabs/report/8">Report 8</a>\u001b[22m
+\u001b[2m  - attempting click action\u001b[22m
+\u001b[2m    - waiting for element to be visible, enabled and stable\u001b[22m
+\u001b[2m    - element is visible, enabled and stable\u001b[22m
+\u001b[2m    - scrolling into view if needed\u001b[22m
+\u001b[2m    - done scrolling\u001b[22m
+\u001b[2m    - performing click action\u001b[22m`;
+    const { page, clicks } = pageWith({ state: "ok", target }, true);
+    const res = await resolveFailure(page, "browser_click", { target: "#login" }, result(STALLED), false);
+    expect(res.isError).toBe(true);
+    const text = textOf(res);
+    expect(text).not.toMatch(/ELEMENT_|probably moving or covered/);
+    expect(text).toContain(
+      'Could not click link "Sign in" (a#login), #login in time, although Playwright had found it visible, enabled and stable and was already sending the click: the page had not taken the whole click when the time ran out',
+    );
+    expect(text).toContain("The press may have landed and the click may still have run.");
+    expect(text).toContain("Next: take a snapshot (browser_snapshot) to see whether it worked before trying again.");
+    expect(text).toContain("Playwright: TimeoutError: locator.click: Timeout 4977ms exceeded.");
+    expect(clicks).toEqual([]);
+    const json = await resolveFailure(
+      page,
+      "browser_click",
+      { target: "#login" },
+      result(JSON.stringify({ isError: true, error: STALLED })),
+      true,
+    );
+    expect(errorCode(text.replace(/^### Error\n/, ""))).toBe("TIMEOUT");
+    // No element code in JSON either: the target is fine, and a batch step reads TIMEOUT from the message.
+    expect(JSON.parse(textOf(json))).toEqual({ isError: true, error: text.replace(/^### Error\n/, "") });
+  });
+
+  it("does not call a stalled click covered when what covers the target came after it passed its checks", () => {
+    const STALLED = `TimeoutError: locator.click: Timeout 4977ms exceeded.
+Call log:
+  - waiting for locator('aria-ref=e7')
+  - attempting click action
+    - waiting for element to be visible, enabled and stable
+    - element is visible, enabled and stable
+    - scrolling into view if needed
+    - done scrolling
+    - performing click action`;
+    const d: Diagnosis = {
+      state: "covered",
+      target,
+      cover: { role: "dialog", name: "Saved", selector: "div.modal" },
+      buttons: ["Close"],
+    };
+    const text = failureMessage("browser_click", "e7", d, STALLED);
+    expect(text).not.toMatch(/ELEMENT_|would get the click instead/);
+    expect(text).toContain(
+      'Could not click link "Sign in" (a#login), e7 in time, although Playwright had found it visible, enabled and stable and was already sending the click',
+    );
+    expect(text).toContain('dialog "Saved" (div.modal) covers it now, which the click may have opened.');
+    expect(text).toContain("Next: take a snapshot (browser_snapshot) to see whether it worked before trying again.");
+    expect(errorCode(text)).toBe("TIMEOUT");
+    // When Playwright saw the cover take the click, it is the cover's failure.
+    const intercepted = `${STALLED}\n    - <div class="modal"> intercepts pointer events`;
+    expect(failureMessage("browser_click", "e7", d, intercepted)).toMatch(/^ELEMENT_COVERED: /);
+  });
+
+  it("words a hover that stalled while it was being sent without claiming the target was enabled", async () => {
+    const STALLED = `TimeoutError: locator.hover: Timeout 4977ms exceeded.
+Call log:
+\u001b[2m  - waiting for locator('aria-ref=f1e20')\u001b[22m
+\u001b[2m  - attempting hover action\u001b[22m
+\u001b[2m    - waiting for element to be visible and stable\u001b[22m
+\u001b[2m    - element is visible and stable\u001b[22m
+\u001b[2m    - performing hover action\u001b[22m`;
+    const { page } = pageWith({ state: "ok", target }, true);
+    const res = await resolveFailure(page, "browser_hover", { target: "#login" }, result(STALLED), false);
+    const text = textOf(res);
+    expect(text).toContain("although Playwright had found it visible and stable and was already sending the hover");
+    expect(text).toContain("the page had not taken the whole hover when the time ran out");
+    // A hover presses nothing: the pointer may have reached the target.
+    expect(text).toContain("The pointer may have reached it and the hover may still have run.");
+    expect(text).not.toMatch(/enabled|press/);
   });
 
   it("clicks a moving target once where it is, with the call's button and modifiers", async () => {

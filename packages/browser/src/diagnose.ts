@@ -289,7 +289,22 @@ export function failureMessage(
   original: string,
   link = "",
 ): string {
-  return `${failureCode(d)}: ${explanation(tool, target, d, original, link)}`;
+  const text = explanation(tool, target, d, original, link);
+  return sentUnfinished(d, original) ? text : `${failureCode(d)}: ${text}`;
+}
+
+/**
+ * True when the time ran out while Playwright was sending the action to a target that had passed
+ * its checks (visible, enabled, stable) and is fine now, or covered now by an element Playwright
+ * never saw take the action (one the action may have opened): the page had not taken the press,
+ * which says nothing about the element. Not an element failure, so it gets no element code.
+ */
+function sentUnfinished(d: Diagnosis | undefined, original: string): boolean {
+  return (
+    (d?.state === "ok" || d?.state === "covered") &&
+    actionUnfinished(original) &&
+    !/intercepts pointer events/.test(original)
+  );
 }
 
 function explanation(tool: string, target: string, d: Diagnosis | undefined, original: string, link: string): string {
@@ -304,6 +319,21 @@ function explanation(tool: string, target: string, d: Diagnosis | undefined, ori
     ].join("\n");
   }
   const what = `${named(d.target)}, ${target}`;
+  if (sentUnfinished(d, original)) {
+    // Name the action by the tool, and the checks by what Playwright logged: a hover or a drag does not wait for "enabled".
+    const action = { browser_click: "click", browser_hover: "hover", browser_drag: "drag" }[tool] ?? "action";
+    const checks = /element is visible, enabled and stable/.test(stripAnsi(original))
+      ? "visible, enabled and stable"
+      : "visible and stable";
+    // A hover presses nothing: what may have reached the page is the pointer.
+    const landed = action === "hover" ? "The pointer may have reached it" : "The press may have landed";
+    const cover = d.state === "covered" ? ` ${named(d.cover)} covers it now, which the ${action} may have opened.` : "";
+    return [
+      `Could not ${verb} ${what}${link} in time, although Playwright had found it ${checks} and was already sending the ${action}: the page had not taken the whole ${action} when the time ran out (a busy machine, or a script of the page holding it). ${landed} and the ${action} may still have run.${cover}`,
+      "Next: take a snapshot (browser_snapshot) to see whether it worked before trying again.",
+      detail,
+    ].join("\n");
+  }
   switch (d.state) {
     case "covered":
       return [
@@ -349,10 +379,11 @@ const COVER_STABLE_MS = 300;
  * The error text of a diagnosed call, in the shape the call asked for. The JSON form carries the
  * code and, for a covered target, the element in the way.
  */
-function errorText(message: string, d: Diagnosis | undefined, json: boolean): string {
+function errorText(message: string, d: Diagnosis | undefined, json: boolean, original = ""): string {
   if (!json) return `### Error\n${message}`;
   const cover = d?.state === "covered" ? { cover: d.cover } : {};
-  return JSON.stringify({ isError: true, code: failureCode(d), error: message, ...cover }, null, 2);
+  const code = sentUnfinished(d, original) ? {} : { code: failureCode(d) };
+  return JSON.stringify({ isError: true, ...code, error: message, ...cover }, null, 2);
 }
 
 /** The target of a diagnosed call, as its arguments name it. */
@@ -442,7 +473,7 @@ export function actionWasDone(error: string): boolean {
  * True when the time ran out while Playwright was sending the action: the call log says
  * "performing click action" and never "click action done". Sending the press and release waits for
  * the page to take each one, so a handler that holds the page (or a busy machine) keeps the log
- * there: the press may have reached the page, and the action may have run.
+ * there: the press (for a hover, the pointer) may have reached the page, and the action may have run.
  */
 export function actionUnfinished(error: string): boolean {
   const log = stripAnsi(error);
@@ -990,5 +1021,8 @@ export async function explainFailure(
   const d = await diagnoseTarget(page, tool, target);
   const link = d?.state === "ok" && tool === "browser_click" ? await linkNote(page, target) : "";
   const message = failureMessage(tool, target, d, original, link);
-  return { ...result, content: [{ type: "text", text: errorText(message, d, json) }, ...result.content.slice(1)] };
+  return {
+    ...result,
+    content: [{ type: "text", text: errorText(message, d, json, original) }, ...result.content.slice(1)],
+  };
 }

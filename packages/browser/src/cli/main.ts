@@ -19,16 +19,20 @@ import {
   withoutAsk,
   wrap,
 } from "turno-core/cli";
-import { api } from "../api.js";
+import { isValidIdentityId } from "../ids.js";
 import { PACKAGE_VERSION } from "../runtime-stats.js";
-import { type BrowserCli, browserCli } from "./commands.js";
-import { standaloneHost } from "./context.js";
-import { COMPLETION_USAGE, complete, completionScript } from "./completion.js";
+import type { BrowserCli } from "./commands.js";
+import type { CliDeps } from "./context.js";
 
 /**
  * `turno-browser <command>`: the identity commands on their own, without turno-cli. The same
  * commands run inside turno as `turno browser <command>`; only the names in help and hints
  * differ. The MCP server itself is the other program of this package, `turno-browser-mcp`.
+ *
+ * This file loads only what every run needs. `--version` loads nothing more, `do` (and its short
+ * form `<id> <action>`) loads its own modules (`do-entry.ts`), and the other commands load the
+ * whole table (`commands.ts`, and the `api` it is called with) when one of them runs, so a call
+ * from an agent does not wait for the host, the doctor, the vault and the engines to load.
  */
 
 const PROGRAM = "turno-browser";
@@ -98,6 +102,50 @@ export function renderHelp(io: Io, cli: BrowserCli): string[] {
   return out;
 }
 
+/**
+ * The names of the commands in the table (`commands.ts`), hidden ones included. It lets a run tell
+ * `turno-browser <id> <action>` from a command without loading the table; a test keeps it equal to
+ * the table's own.
+ */
+export const SUBCOMMANDS: readonly string[] = [
+  "init",
+  "setup",
+  "background",
+  "tabs",
+  "sessions",
+  "secret",
+  "identities",
+  "list",
+  "add",
+  "show",
+  "set",
+  "status",
+  "host",
+  "doctor",
+  "install-browser",
+  "reputation",
+  "scrub",
+  "clear-site",
+  "bandwidth",
+  "vault",
+  "record",
+  "flows",
+  "replay",
+  "teach",
+  "traces",
+  "live",
+  "pause",
+  "resume",
+  "export",
+  "import",
+  "remove",
+  "rm",
+  "destroy",
+  "login",
+  "do",
+  "bench",
+];
+
 function colorValue(v: string | undefined): ColorMode {
   if (isColorMode(v)) return v;
   return fail(
@@ -152,6 +200,22 @@ function report(err: unknown, io: Io, json: boolean): number {
   return code;
 }
 
+/** How the commands ask a person, besides the `api` they are called with. */
+function cliDeps(): Omit<CliDeps, "api"> {
+  return {
+    interactive: (o) => Boolean(o.ask),
+    confirm: (question, o) => confirm(o, question.replace(/ \[y\/N\] $/, "")),
+  };
+}
+
+/** Every command, with the `api` they call: loaded when a command other than `do` and `--version` runs. */
+async function loadCli(): Promise<BrowserCli> {
+  const { api } = await import("../api.js");
+  const { browserCli } = await import("./commands.js");
+  const { standaloneHost } = await import("./context.js");
+  return browserCli(standaloneHost(), { api, ...cliDeps() });
+}
+
 export async function main(args: string[], io: Io = defaultIo()): Promise<number> {
   let picked: ReturnType<typeof takeGlobals>;
   try {
@@ -164,29 +228,20 @@ export async function main(args: string[], io: Io = defaultIo()): Promise<number
   // --no-input is TURNO_NO_INPUT=1, as in turno.
   if (picked.noInput) io = { ...withoutAsk(io), env: { ...io.env, TURNO_NO_INPUT: "1" } };
   else if (io.ask && noInputReason(io.env)) io = withoutAsk(io);
-  const cli = browserCli(standaloneHost(), {
-    api,
-    interactive: (o) => Boolean(o.ask),
-    confirm: (question, o) => confirm(o, question.replace(/ \[y\/N\] $/, "")),
-  });
   const [head, ...tail] = picked.argv;
   const json = wantsJson(picked.argv);
   try {
-    if (head === undefined || head === "-h" || head === "--help" || (head === "help" && !tail.length)) {
-      for (const l of renderHelp(io, cli)) io.out(l);
-      return Exit.ok;
-    }
     if (head === "--version" || head === "-v") {
       io.out(`${PROGRAM} ${version()}`);
       return Exit.ok;
     }
-    if (head === "__complete") {
-      const words = tail[0] === "--" ? tail.slice(1) : tail;
-      for (const c of complete(words.length ? words : [""], cli.subs, io.env)) io.out(c);
-      return Exit.ok;
+    if (head === "do") {
+      const { runDo } = await import("./do-entry.js");
+      return await runDo(tail, io, cliDeps());
     }
-    if (head === "completion") {
-      if (tail[0] === "--help" || tail[0] === "-h") {
+    if (head === "completion" || (head === "help" && tail[0] === "completion")) {
+      const { COMPLETION_USAGE, completionScript } = await import("./completion.js");
+      if (head === "help" || tail[0] === "--help" || tail[0] === "-h") {
         io.out(COMPLETION_USAGE(PROGRAM));
         return Exit.ok;
       }
@@ -195,8 +250,26 @@ export async function main(args: string[], io: Io = defaultIo()): Promise<number
       io.out(script.trimEnd());
       return Exit.ok;
     }
-    if (head === "help" && tail[0] === "completion") {
-      io.out(COMPLETION_USAGE(PROGRAM));
+    // `<id> <action>`, the short form of `do <id> <action>`: the table's own test (`help` is handled below).
+    if (
+      head !== undefined &&
+      head !== "help" &&
+      tail[0] !== undefined &&
+      !SUBCOMMANDS.includes(head) &&
+      isValidIdentityId(head)
+    ) {
+      const entry = await import("./do-entry.js");
+      if (entry.isDoAction(tail[0])) return await entry.runShortDo(picked.argv, io, cliDeps());
+    }
+    const cli = await loadCli();
+    if (head === undefined || head === "-h" || head === "--help" || (head === "help" && !tail.length)) {
+      for (const l of renderHelp(io, cli)) io.out(l);
+      return Exit.ok;
+    }
+    if (head === "__complete") {
+      const { complete } = await import("./completion.js");
+      const words = tail[0] === "--" ? tail.slice(1) : tail;
+      for (const c of complete(words.length ? words : [""], cli.subs, io.env)) io.out(c);
       return Exit.ok;
     }
     if (head === "help") return await cli.command.run([...tail, "--help"], io);

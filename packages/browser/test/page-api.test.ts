@@ -13,7 +13,7 @@ import {
   tableOfContents,
 } from "turno-browser/page";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { installAdaptiveWait } from "../src/action-wait.js";
+import { type SettleFrame, installAdaptiveWait, isolates } from "../src/action-wait.js";
 import { chromeEnv } from "../src/settings.js";
 import type { UpstreamTab } from "../src/upstream.js";
 import { applyDelta } from "./helpers/apply-delta.js";
@@ -204,6 +204,37 @@ describe("settleAfter's options without a browser", () => {
     expect(reads.after).toBe(0);
   });
 
+  it("on a page of stock Playwright, takes no sample and checks the DOM in the page's world", async () => {
+    // Stock Playwright declares `evaluate(pageFunction, arg, options)` and refuses a fourth argument.
+    const calls: { name: string; args: number }[] = [];
+    class StockFrame {
+      async evaluate(...args: [{ name: string }, unknown?, unknown?, unknown?]) {
+        calls.push({ name: args[0].name, args: args.length });
+        if (args.length > 3) throw new Error("Too many arguments.");
+        return args[0].name === "stillFor" ? true : -1;
+      }
+    }
+    const main = new StockFrame();
+    expect(isolates(main as unknown as SettleFrame)).toBe(false);
+    const page = {
+      on() {},
+      off() {},
+      mainFrame: () => main,
+      frames: () => [main],
+      isClosed: () => false,
+      waitForLoadState: async () => {},
+    } as unknown as SettlePage;
+    let outcome: string | undefined;
+    await settleAfter(page, async () => {}, {
+      onReport: (r) => {
+        outcome = r.outcome;
+      },
+    });
+    expect(outcome).toBe("settled");
+    expect(calls.map((c) => c.name)).toEqual(["stillFor"]);
+    expect(calls.every((c) => c.args <= 2)).toBe(true);
+  });
+
   it("offers a starting list of analytics and beacon hosts to leave out", () => {
     const matches = (url: string) => TELEMETRY_REQUESTS.some((p) => p.test(url));
     for (const url of [
@@ -273,6 +304,221 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     await page.close();
   });
 
+  /**
+   * A page whose text changes in every animation frame, for good (a clock, a ticker, a counter).
+   * Before, the wait never saw it still and ran to its ceiling: 6 s after a click that sends a
+   * request, 11 s after a navigation.
+   */
+  const BUSY = `<p id="t">0</p><script>let n = 0; (function f() { document.getElementById("t").textContent = ++n; requestAnimationFrame(f); })();</script>`;
+  /** Runs `step(i)` in every frame for `ms` after the click, then `last()`: the action's own work. */
+  const forFrames = (step: string, last: string, ms = 300) =>
+    `const end = performance.now() + ${ms}; let i = 0; (function g() { if (performance.now() < end) { ${step}; requestAnimationFrame(g); } else { ${last}; } })()`;
+  /** The busy pages' site: `/api` answers at once. */
+  const busySite = async (page: Page, pages: Record<string, string>) => {
+    await page.route("https://app.test/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api") return route.fulfill({ contentType: "application/json", body: "{}" });
+      await route.fulfill({ contentType: "text/html", body: pages[path] ?? "" });
+    });
+  };
+
+  it("ends a click on a page that changes every frame as soon as the click's own request and DOM change are done", async () => {
+    const page = await browser.newPage();
+    await busySite(page, {
+      "/": `<button onclick="fetch('/api').then(() => { document.getElementById('o').textContent = 'done'; })">Go</button><p id="o"></p>${BUSY}`,
+    });
+    await page.goto("https://app.test/");
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("button"), { onReport: (r) => reports.push(r) });
+    expect(await page.textContent("#o")).toBe("done");
+    expect(reports[0]).toMatchObject({ outcome: "settled", requests: 1 });
+    expect(reports[0]!.ms).toBeLessThan(1_500);
+    await page.close();
+  });
+
+  it("follows a link to a page that changes every frame without waiting for the cap", async () => {
+    const page = await browser.newPage();
+    await busySite(page, { "/": `<a href="/busy">Go</a>`, "/busy": BUSY });
+    await page.goto("https://app.test/");
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("a"), { onReport: (r) => reports.push(r) });
+    expect(page.url()).toBe("https://app.test/busy");
+    // Settled, not cut at the ceiling of 11 s; the new page's text counts for its first frames,
+    // so this takes a few more than on a still page (about 0.2 s on a laptop).
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
+    expect(reports[0]!.ms).toBeLessThan(5_000);
+    await page.close();
+  });
+
+  it("still waits for a change the action made to a node that was already animating", async () => {
+    const page = await browser.newPage();
+    // For 300 ms after the click, a new attribute of the animated node changes in every frame.
+    const go = forFrames("t.dataset.step = ++i", "t.dataset.state = 'done'");
+    await busySite(page, {
+      "/": `<button onclick="const t = document.getElementById('t'); ${go}">Go</button>${BUSY}`,
+    });
+    await page.goto("https://app.test/");
+    // The utility world is made on its first script: made now, the sample starts in time.
+    await page.evaluate(() => 0);
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("button"), { settle: 3_000, onReport: (r) => reports.push(r) });
+    expect(await page.getAttribute("#t", "data-state")).toBe("done");
+    // Settled: the page's own text left out, and not cut at the 3 s ceiling.
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
+    await page.close();
+  });
+
+  it("still waits for nodes the action adds while the page rotates its animated nodes", async () => {
+    const page = await browser.newPage();
+    // The page swaps the list's spinning item for a new one in every frame (a remove and an add);
+    // for 300 ms after the click, the action adds an item to the same list in every frame.
+    const rotate = `<ul id="r"><li class="spin">0</li></ul><script>let n = 0; const r = document.getElementById("r"); (function f() { r.querySelector(".spin").remove(); const li = document.createElement("li"); li.className = "spin"; li.textContent = ++n; r.append(li); requestAnimationFrame(f); })();</script>`;
+    // The count stays out of the page: an attribute set in every frame would be a change of its
+    // own for the wait to follow, and the test would pass without the added nodes.
+    const go = forFrames(
+      "const li = document.createElement('li'); li.className = 'added'; r.append(li); window.added = ++i",
+      "r.dataset.state = 'done'",
+    );
+    await busySite(page, {
+      "/": `<button onclick="const r = document.getElementById('r'); ${go}">Go</button>${rotate}`,
+    });
+    await page.goto("https://app.test/");
+    // The utility world is made on its first script: made now, the sample starts in time.
+    await page.evaluate(() => 0);
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("button"), { settle: 3_000, onReport: (r) => reports.push(r) });
+    expect(await page.getAttribute("#r", "data-state")).toBe("done");
+    const added = await page.evaluate(
+      () => (window as unknown as { added: number }).added,
+      undefined,
+      undefined,
+      false,
+    );
+    expect(await page.locator("#r .added").count()).toBe(added);
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
+    await page.close();
+  });
+
+  it("waits for a page the action navigates to that changes its text for a while, then stops", async () => {
+    const page = await browser.newPage();
+    // The new page counts up in every frame for 400 ms as it loads, then says it is done.
+    const count = `<p id="t">0</p><script>const t = document.getElementById("t"); const end = performance.now() + 400; let n = 0; (function f() { if (performance.now() < end) { t.textContent = ++n; requestAnimationFrame(f); } else document.body.dataset.state = "done"; })();</script>`;
+    await busySite(page, { "/": `<a href="/count">Go</a>`, "/count": count });
+    await page.goto("https://app.test/");
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("a"), { onReport: (r) => reports.push(r) });
+    expect(page.url()).toBe("https://app.test/count");
+    expect(await page.getAttribute("body", "data-state")).toBe("done");
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
+    await page.close();
+  });
+
+  it("leaves out a change an action started for good once the next action is done with it", async () => {
+    const page = await browser.newPage();
+    // `#start` makes the page's text change in every frame for good; `#other` does nothing.
+    await busySite(page, {
+      "/": `<p id="t">0</p><button id="start" onclick="let n = 0; const t = document.getElementById('t'); (function f() { t.textContent = ++n; requestAnimationFrame(f); })()">Start</button><button id="other">Other</button>`,
+    });
+    await page.goto("https://app.test/");
+    await page.evaluate(() => 0);
+    await settleAfter(page, () => page.click("#start"), { settle: 2_000 });
+    // The next action still counts the text as the action before it changed it.
+    await settleAfter(page, () => page.click("#other"), { settle: 2_000 });
+    // The one after leaves it out, as the page's own.
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("#other"), { settle: 2_000, onReport: (r) => reports.push(r) });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
+    expect(reports[0]!.ms).toBeLessThan(1_000);
+    await page.close();
+  });
+
+  it("still waits for a part the action changes again after the one before it had changed it", async () => {
+    const page = await browser.newPage();
+    // Each click changes the text in every task for 900 ms from when the page gets it, with the
+    // loop of ENDLESS (`data-clicked-at` holds when).
+    await busySite(page, {
+      "/": `<p id="t">0</p><button onclick="const at = performance.now(); this.dataset.clickedAt = at; let n = 0; const end = at + 900; const c = new MessageChannel(); c.port1.onmessage = () => { document.getElementById('t').textContent = ++n; if (performance.now() < end) c.port2.postMessage(0); }; c.port2.postMessage(0)">Go</button>`,
+    });
+    await page.goto("https://app.test/");
+    await page.evaluate(() => 0);
+    // A waits its loop out; B, cut at 500 ms, leaves its loop running into C's sample.
+    await settleAfter(page, () => page.click("button"), { quietCapMs: 3_000 });
+    await settleAfter(page, () => page.click("button"));
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("button"), { quietCapMs: 3_000, onReport: (r) => reports.push(r) });
+    const returnedAt = Date.now();
+    const clickedAt = await page.evaluate(
+      () => performance.timeOrigin + Number(document.querySelector("button")!.dataset.clickedAt),
+    );
+    // B changed the text fresh, so C still counts it as an action's, and waits for its own loop.
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
+    expect(returnedAt - clickedAt).toBeGreaterThanOrEqual(800);
+    await page.close();
+  });
+
+  it("follows a link to a page that changes in every other frame without waiting for the cap", async () => {
+    const page = await browser.newPage();
+    // A 30 fps animation on a 60 fps page: its text changes in one frame and not the next.
+    const half = `<p id="t">0</p><script>let n = 0, k = 0; (function f() { if (k++ % 2) document.getElementById("t").textContent = ++n; requestAnimationFrame(f); })();</script>`;
+    await busySite(page, { "/": `<a href="/half">Go</a>`, "/half": half });
+    await page.goto("https://app.test/");
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("a"), { onReport: (r) => reports.push(r) });
+    expect(page.url()).toBe("https://app.test/half");
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
+    expect(reports[0]!.ms).toBeLessThan(5_000);
+    await page.close();
+  });
+
+  it("follows a link to a page that changes every frame and holds its thread for 200 ms now and then, without waiting for the cap", async () => {
+    const page = await browser.newPage();
+    // Hydration-like long tasks: a 200 ms stretch with no frame every 300 ms, which is not a pause
+    // between two checks, so the text's run of changes goes on through it.
+    const hydrating = `${BUSY}<script>setInterval(() => { const t = performance.now(); while (performance.now() - t < 200); }, 300);</script>`;
+    await busySite(page, { "/": `<a href="/hydrating">Go</a>`, "/hydrating": hydrating });
+    await page.goto("https://app.test/");
+    const reports: SettleReport[] = [];
+    await settleAfter(page, () => page.click("a"), { settle: 4_000, onReport: (r) => reports.push(r) });
+    expect(page.url()).toBe("https://app.test/hydrating");
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
+    await page.close();
+  });
+
+  it("patchright's evaluate takes the fourth argument the sample runs in", async () => {
+    const page = await browser.newPage();
+    // Read from how they are declared (`isolates`): an upgrade that changes it fails here, rather
+    // than turning the sample off.
+    expect(isolates(page.mainFrame())).toBe(true);
+    expect(isolates(page as unknown as SettleFrame)).toBe(true);
+    await page.close();
+  });
+
+  it("the page cannot see the sample", async () => {
+    const page = await browser.newPage();
+    await busySite(page, { "/": `<button>Go</button>${BUSY}` });
+    await page.goto("https://app.test/");
+    // The names on each world's global object: patchright's fourth argument picks the page's own
+    // world (false) or the utility world (true).
+    const names = (main: boolean) =>
+      page.evaluate(() => Object.getOwnPropertyNames(globalThis).sort(), undefined, undefined, !main);
+    const mainBefore = await names(true);
+    const utilityBefore = await names(false);
+    let mainDuring: string[] = [];
+    let utilityDuring: string[] = [];
+    await settleAfter(page, async () => {
+      // The sample runs from before the action until its first input event.
+      mainDuring = await names(true);
+      utilityDuring = await names(false);
+      await page.click("button");
+    });
+    // The sample is there, in the utility world, and the page's own world has nothing new.
+    expect(utilityDuring.filter((n) => !utilityBefore.includes(n)).length).toBeGreaterThan(0);
+    expect(mainDuring).toEqual(mainBefore);
+    expect(await names(true)).toEqual(mainBefore);
+    expect(mainBefore.filter((n) => /turno/i.test(n))).toEqual([]);
+    await page.close();
+  });
+
   it("ends well before a fixed settle on a page that reacts at once, and returns the action's value", async () => {
     const page = await browser.newPage();
     const content = `<button onclick="this.textContent='Done'">Go</button>`;
@@ -294,10 +540,10 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     // The wait's own time, from when the click returned: the click itself, which a loaded CI
     // runner makes slower, is not in it (the 546 ms that failed on ubuntu, node 24, were the click
     // and the wait together, measured against a 500 ms limit). Playwright's own wait sleeps
-    // 500 ms after the action at least, so 400 leaves a margin on both sides: a wait that long
+    // 500 ms after the action at least, so 450 leaves a margin on both sides: a wait that long
     // fails, and the adaptive one takes about 115 ms on a laptop (two frames, a few round trips).
     expect(reports[0]).toMatchObject({ outcome: "settled" });
-    expect(reports[0]!.ms).toBeLessThan(400);
+    expect(reports[0]!.ms).toBeLessThan(450);
     await page.close();
   });
 

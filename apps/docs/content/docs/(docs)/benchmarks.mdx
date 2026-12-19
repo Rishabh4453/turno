@@ -210,6 +210,44 @@ Apple M3, 16 GB, macOS, Node 26.13, Chrome 157 headless, turno-browser 0.3.0, 20
 
 Every run of both configurations succeeded, with the same calls and tokens: a shorter settle changes only the wait. It saves the most where a task is mostly actions (`shadow`, `frames`, `dialog`), little where the time goes to the page (`slow`, whose interval crosses zero) or to one call (`find`). Peak memory was about 1,000 MiB per run (1,630 MiB with ten tabs open) in both. The `overlay` task spends about 5 s in its first click: the click waits out the action timeout before turno says which element covers the button. The machine was busy with other work during the run, which is what the pairs are for.
 
+### Evaluation suite, build against build
+
+The suite ran on two builds in one run: the build before the changes that make a call return sooner (commit `96874153`, "before") and the build with them ("after"). Each ran in two configurations: `default`, the server as installed, and `lean`, the `identity.json` keys `"cursor": "off"`, `"live": {"enabled": false}` and `"record": {"screenshots": false, "flows": false}`, which turn off what a call does besides its action. Every task, three rounds, the four configurations in turn with the order rotating from one round to the next. Chrome 159 headless on a devbox, a Linux server with 8 cores (AMD EPYC 7R13) and 31 GB, at normal priority. Each part of the run started only while the 1-minute load average was under 2. The task times are medians of three runs, and the last row is the median of the three round totals.
+
+| Task | `default` before | `default` after | `lean` before | `lean` after |
+|---|---|---|---|---|
+| `form` | 800 ms | 539 ms | 417 ms | 440 ms |
+| `popup` | 816 ms | 569 ms | 457 ms | 501 ms |
+| `overlay` | 998 ms | 889 ms | 754 ms | 788 ms |
+| `slow` | 3,015 ms | 2,942 ms | 2,900 ms | 2,917 ms |
+| `tabs` | 5,775 ms | 4,073 ms | 3,257 ms | 3,281 ms |
+| `shadow` | 486 ms | 427 ms | 318 ms | 332 ms |
+| `frames` | 918 ms | 755 ms | 642 ms | 656 ms |
+| `dialog` | 432 ms | 320 ms | 269 ms | 289 ms |
+| `find` | 335 ms | 332 ms | 298 ms | 300 ms |
+| `count` | 179 ms | 164 ms | 156 ms | 155 ms |
+| `clicks` | 3,098 ms | 2,471 ms | 1,925 ms | 2,126 ms |
+| All eleven | 16,818 ms | 13,502 ms | 11,364 ms | 11,817 ms |
+
+Every task passed in every run, and no action landed on another element than the one the call named, in 111 actions per configuration. The total of `default` was lower after the changes in each of the three rounds (16,676 to 16,861 ms before, 13,447 to 13,504 ms after). `lean` has no screenshot, flows or cursor for the changes to move; its total was 4.0% higher after them (11,271 to 11,450 ms before, 11,763 to 11,875 ms after).
+
+By tool, the median call in the same run, in ms:
+
+| Tool | Calls, `default` after | `default` before | `default` after | `lean` before | `lean` after |
+|---|---|---|---|---|---|
+| `browser_click` | 102 | 258 | 231 | 186 | 201 |
+| `browser_type` | 9 | 120 | 85 | 52 | 54 |
+| `browser_fill_form` | 3 | 369 | 193 | 143 | 153 |
+| `browser_navigate` | 33 | 82 | 70 | 56 | 55 |
+| `browser_tabs` | 129 | 63 | 18 | 14 | 13 |
+| `browser_handle_dialog` | 3 | 187 | 126 | 127 | 126 |
+| `browser_snapshot` | 33 | 14 | 15 | 13 | 13 |
+| `browser_find` | 33 | 16 | 16 | 15 | 15 |
+| `browser_wait_for` | 24 | 18 | 22 | 14 | 14 |
+| `browser_read` | 3 | 53 | 55 | 57 | 55 |
+
+The calls that act return sooner, and a call that only reads takes about as long as before. After an action, the recording takes its screenshot once the result has been sent. The next call that acts waits for that screenshot before its checks read the page (the per-call timing, `do --metrics` or `_meta.timing`, shows the wait as `observe`); a call that only reads (`browser_snapshot`, `browser_find`, `browser_read`, `browser_wait_for`, `browser_tabs` list, the console and network reads) goes on meanwhile, unless turno brings another tab to front, opens a tab or loads a parked one around it. The suite has no model between its calls, so it sends the next call at once. With a pause of 1 s before each call, as a model takes to answer, one more round of every task summed the time spent in calls, pauses left out: 15,384 ms before and 11,237 ms after with `default`, 10,269 ms before and 11,017 ms after with `lean`. Every run passed there too.
+
 ### Per-call storage work
 
 After every browser call the server reads the context's cookies and the page's web storage so that cookie and storage values never reach the model, and a call that ends on a page that just loaded waits, up to 2 s, for that page's challenge check. `pnpm bench:storage` measures both on a throwaway identity seeded with 0, 1,000 and 5,000 cookies (`--cookies` for other counts): the wall time of `browser_tabs list`, a call with no browser work of its own; `context.cookies()` alone; the masking step on the same cookies, first and then warm; and the challenge check on the blank page and the 400-row catalog.

@@ -8,8 +8,8 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { ensurePrivateDir } from "turno-core/paths";
-import { pidAlive } from "turno-core/process";
-import { BackgroundError, OWNER_HEADER } from "./background.js";
+import { type ProcTable, pidAlive } from "turno-core/process";
+import { BackgroundError, OWNER_HEADER } from "./background-protocol.js";
 import {
   type BackgroundState,
   backgroundDir,
@@ -21,6 +21,7 @@ import {
 import type { TabRow } from "./host.js";
 import { assertIdentityId } from "./ids.js";
 import { namesEnv } from "./names.js";
+import { serverTempEnv } from "./playwright-sockets.js";
 
 /**
  * The client of an identity's background server (`background.ts`): start it when it is not
@@ -33,11 +34,18 @@ import { namesEnv } from "./names.js";
  * session the server no longer knows (it restarted) is replaced by a new one (`resumed: false`).
  */
 
-export { BackgroundError } from "./background.js";
+export { BackgroundError } from "./background-protocol.js";
 export type { BackgroundState } from "./background-state.js";
 
 export interface BackgroundClientOptions {
   env?: NodeJS.ProcessEnv;
+  /**
+   * The process table to check a server's pid against, for a caller that read it a moment ago
+   * (`turno-browser do` reads it once per command). Not a setting. Only the first check of a call
+   * uses it: waiting for a server to start, and trying again after the connection failed, read
+   * the table anew.
+   */
+  procTable?: () => ProcTable | undefined;
 }
 
 export interface StartBackgroundOptions extends BackgroundClientOptions {
@@ -96,10 +104,16 @@ function envOf(options?: BackgroundClientOptions): NodeJS.ProcessEnv {
   return options?.env ?? process.env;
 }
 
+/** The same options without the shared process table: the next check reads it anew. */
+function freshOf<T extends BackgroundClientOptions>(options: T): Omit<T, "procTable"> {
+  const { procTable: _shared, ...rest } = options;
+  return rest;
+}
+
 /** The running background server of the identity, or undefined (a state left by a killed one is removed). */
 export function backgroundStatus(id: string, options?: BackgroundClientOptions): BackgroundState | undefined {
   assertIdentityId(id);
-  const state = liveBackground(id, envOf(options));
+  const state = liveBackground(id, envOf(options), options?.procTable);
   return state?.transport ? state : undefined;
 }
 
@@ -127,6 +141,10 @@ export async function startBackground(id: string, options: StartBackgroundOption
   const env = envOf(options);
   const running = backgroundStatus(id, options);
   if (running) return { state: running, started: false };
+  // The server's own environment: a long TMPDIR would put Playwright's socket path, and Chrome's
+  // own on Linux, over the limit (`serverTempEnv`).
+  const serverEnv = { ...namesEnv(), ...env };
+  Object.assign(serverEnv, serverTempEnv(serverEnv));
   // Files the server saves (snapshots, downloads) land in its private folder, not where it was started.
   const dir = ensurePrivateDir(backgroundDir(id, env), env);
   const logFile = backgroundLogPath(id, env);
@@ -149,7 +167,7 @@ export async function startBackground(id: string, options: StartBackgroundOption
       process.execPath,
       [options.bin ?? defaultBin(), "--identity", id, "--background", ...(options.args ?? [])],
       // windowsHide: on Windows a detached child gets a console window of its own otherwise.
-      { detached: true, stdio: ["ignore", fd, fd], env: { ...namesEnv(), ...env }, cwd: dir, windowsHide: true },
+      { detached: true, stdio: ["ignore", fd, fd], env: serverEnv, cwd: dir, windowsHide: true },
     );
     child.once("exit", (code, signal) => {
       exited = code ?? (signal ? -1 : null);
@@ -163,8 +181,8 @@ export async function startBackground(id: string, options: StartBackgroundOption
   }
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_START_TIMEOUT_MS);
   for (;;) {
-    // Ready: this call's server, or one another call started at the same time.
-    const state = backgroundStatus(id, options);
+    // Ready: this call's server, or one another call started at the same time. Read anew each time.
+    const state = backgroundStatus(id, freshOf(options));
     if (state) return { state, started: true };
     if (exited !== undefined) {
       const said = (() => {
@@ -425,21 +443,26 @@ export async function openBackgroundSession(id: string, options: OpenSessionOpti
   const startOptions: StartBackgroundOptions | undefined =
     options.start === false
       ? undefined
-      : { ...(typeof options.start === "object" ? options.start : {}), ...(options.env ? { env: options.env } : {}) };
-  const find = async (): Promise<BackgroundState> => {
-    if (startOptions) return (await startBackground(id, startOptions)).state;
-    const state = backgroundStatus(id, options);
+      : {
+          ...(typeof options.start === "object" ? freshOf(options.start) : {}),
+          ...(options.env ? { env: options.env } : {}),
+        };
+  const find = async (procTable?: () => ProcTable | undefined): Promise<BackgroundState> => {
+    const shared = procTable ? { procTable } : {};
+    if (startOptions) return (await startBackground(id, { ...startOptions, ...shared })).state;
+    const state = backgroundStatus(id, { ...freshOf(options), ...shared });
     if (!state) throw new BackgroundError(`the background server of browser identity "${id}" is not running`);
     return state;
   };
-  let state = await find();
+  let state = await find(options.procTable);
   let conn: Awaited<ReturnType<typeof connect>>;
   try {
     conn = await connect(state, options);
   } catch (err) {
     if (!unreachable(err))
       throw new BackgroundError(`the background server of "${id}" refused the session: ${(err as Error).message}`);
-    // It exited between the status and the connection (its idle limit): once more, from the start.
+    // It exited between the status and the connection (its idle limit): once more, from the start,
+    // and reading the process table anew: the one this call was given may be older than the exit.
     await sleep(100);
     state = await find();
     conn = await connect(state, options).catch((again: unknown) => {

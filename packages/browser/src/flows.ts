@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { browserPaths as paths, replaceFileSync } from "turno-core/paths";
 import type { Fingerprint } from "./fingerprint.js";
 import { assertIdentityId } from "./ids.js";
+import { dropWrites, fileWritten, writeLater } from "./write-queue.js";
 
 /**
  * Saved flows: the browser actions a session made on an identity, stored so that
@@ -285,16 +286,39 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 }
 
-/** Writes a flow (mode 600, through a rename). Validates first. */
-export function writeFlow(id: string, flow: Flow, env: NodeJS.ProcessEnv = process.env): string {
+/** A flow's file and text, validated. */
+function flowFile(id: string, flow: Flow, env: NodeJS.ProcessEnv): { path: string; text: string } {
   const problems = flowProblems(flow);
   if (problems.length) throw new FlowError(`flow "${flow.name}" ${problems.join("; ")}`);
-  const path = flowPath(id, flow.name, env);
+  return { path: flowPath(id, flow.name, env), text: `${JSON.stringify(flow, null, 2)}\n` };
+}
+
+/** Writes a flow (mode 600, through a rename). Validates first. */
+export function writeFlow(id: string, flow: Flow, env: NodeJS.ProcessEnv = process.env): string {
+  const { path, text } = flowFile(id, flow, env);
   mkdirSync(flowsDir(id, env), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(flow, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(tmp, text, { mode: 0o600 });
   replaceFileSync(tmp, path);
   return path;
+}
+
+/**
+ * Writes a flow as it is now after the call's result, in order with the file's other writes
+ * (`write-queue.ts`), then runs `then`. Validates first, at once.
+ */
+export function writeFlowLater(id: string, flow: Flow, env: NodeJS.ProcessEnv = process.env, then?: () => void): void {
+  const { path, text } = flowFile(id, flow, env);
+  writeLater(path, text, then);
+}
+
+/**
+ * Waits for the writes this process queued of an identity's flow (`name`), or of all its flows,
+ * so a read right after a step sees it. A reader in the server awaits this before `readFlow` or
+ * `listFlows`; another process (the CLI) reads what is on disk.
+ */
+export async function flowsWritten(id: string, env: NodeJS.ProcessEnv = process.env, name?: string): Promise<void> {
+  await fileWritten(name === undefined ? flowsDir(id, env) : flowPath(id, name, env));
 }
 
 /** A saved flow; throws a FlowError when there is none or it cannot be used. */
@@ -354,10 +378,14 @@ export function listFlows(id: string, env: NodeJS.ProcessEnv = process.env): Flo
   return out.sort((a, b) => b.updated.localeCompare(a.updated) || a.name.localeCompare(b.name));
 }
 
-/** Deletes a flow; false when there was none. */
+/**
+ * Deletes a flow; false when there was none. A write of it this process has not landed yet (the
+ * identity's own recording, `writeFlowLater`) is dropped, so it is not written back.
+ */
 export function removeFlow(id: string, name: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const path = flowPath(id, name, env);
-  if (!existsSync(path)) return false;
+  const pending = dropWrites(path);
+  if (!existsSync(path)) return pending;
   rmSync(path, { force: true });
   return true;
 }
@@ -376,5 +404,6 @@ export function rotateAutoFlows(id: string, keep: number, env: NodeJS.ProcessEnv
 
 /** Removes every flow of an identity (when the identity goes). */
 export function removeFlows(id: string, env: NodeJS.ProcessEnv = process.env): void {
+  dropWrites(flowsDir(id, env));
   rmSync(flowsDir(id, env), { recursive: true, force: true });
 }

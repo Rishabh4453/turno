@@ -2,7 +2,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -122,6 +122,41 @@ describe.skipIf(reason !== undefined)(
       expect(await stopBackground(ID, { env })).toBe(true);
       expect(await waitFor(() => !alive(chrome!), 10_000), "Chrome closed with the server").toBe(true);
     }, 90_000);
+
+    // Playwright keeps a browser's Unix socket under the system's temporary folder and refuses a
+    // path over 103 bytes; the server is given a short private folder for it (`playwright-sockets.ts`).
+    it.skipIf(process.platform === "win32")(
+      "starts with a short socket folder when TMPDIR is long, and answers a tool call",
+      async () => {
+        const tmp = join(sb.home, "t".repeat(Math.max(8, 70 - sb.home.length - 1)));
+        mkdirSync(tmp);
+        expect(tmp.length).toBeGreaterThan(62);
+        // Not ours to remove when it was there before: another turno-browser may be using it.
+        const shared = `/tmp/turno-${process.getuid!()}`;
+        const existed = existsSync(shared);
+        try {
+          const session = await openBackgroundSession(ID, {
+            env: { ...env, TMPDIR: tmp },
+            start: { bin, args: ["--headless"] },
+          });
+          await go(session, "long");
+          expect(await titleOf(session)).toBe("long");
+          await session.end();
+          expect(await stopBackground(ID, { env })).toBe(true);
+        } finally {
+          // rmdir, not rm -r: a folder something else put files in stays.
+          if (!existed)
+            for (const dir of [join(shared, "browser"), shared]) {
+              try {
+                rmdirSync(dir);
+              } catch {
+                /* not made, or not empty */
+              }
+            }
+        }
+      },
+      90_000,
+    );
 
     it("reports its browser, pages, last navigation and memory for status", async () => {
       const session = await openBackgroundSession(ID, { env, start: { bin, args: ["--headless"] } });
@@ -356,9 +391,14 @@ describe.skipIf(reason !== undefined)(
       // The loop ends a fraction of a millisecond short of 180 ms when its start fell mid-millisecond.
       expect(Number(/^cpu: long tasks: 1, longest (\d+) ms/.exec(cpu[1]!)?.[1])).toBeGreaterThanOrEqual(175);
       expect(cpu[2]).toMatch(/^cpu: its renderer process, every tab in it: main thread busy \d+ ms, JS heap [+-]\d/);
+      // The call's phases come with it (`_meta.timing`): the click's own time and the wait after it.
+      const phase = (name: string) => Number(new RegExp(`\\b${name} (\\d+(?:\\.\\d)?) ms`).exec(click.stdout)?.[1]);
+      expect(phase("action")).toBeGreaterThanOrEqual(0);
+      expect(phase("settle")).toBeGreaterThanOrEqual(0);
       expect(tb("do", ID, "snapshot").stdout).not.toContain("cpu:");
       const json = JSON.parse(tb("do", ID, "snapshot", "--metrics", "--json").stdout);
       expect(json.cpu[1]).toBe("long tasks: none");
+      expect(json.timing.action).toBeGreaterThanOrEqual(0);
       // A dialog holds the page: the action still runs and returns, unmeasured.
       tb("do", ID, "open", pages.url("<title>ask</title><button onclick='alert(1)'>ask</button>"));
       const ask = /button "ask" \[ref=(\w+)\]/.exec(tb("do", ID, "snapshot").stdout)?.[1];

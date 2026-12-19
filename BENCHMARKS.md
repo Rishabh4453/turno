@@ -75,3 +75,20 @@ sessions; `mcpd` stayed between 59 and 96 MiB and most of the spread was in the 
   never calls them.
 - Run it on your own machine with your own servers before quoting a number: `turno mcp list`
   shows what you run, and the script's `SERVERS` list is easy to edit.
+
+## turno-browser evaluation suite
+
+The browser server has its own benchmarks in `bench/browser`; [the docs page](https://turno.wimo.dev/docs/benchmarks#turno-browser) describes each of them. The evaluation suite runs eleven scripted tasks on local pages, the same calls in every configuration, and checks the result from what the page received.
+
+### Results
+
+A devbox (Linux, 8 cores, AMD EPYC 7R13, 31 GB), Chrome 159 headless, at normal priority, three rounds in one run with the configurations in turn and the order rotating each round. Each part of the run started only while the 1-minute load average was under 2. The build before the changes that make a call return sooner is commit `96874153`.
+
+| Configuration | Suite, median of three round totals | Passed | Actions on another element than the one named |
+|---|---|---|---|
+| `default`, build before | 16,818 ms | 33 of 33 | 0 of 111 |
+| `default`, build with the changes | 13,502 ms | 33 of 33 | 0 of 111 |
+| `lean`, build before | 11,364 ms | 33 of 33 | 0 of 111 |
+| `lean`, build with the changes | 11,817 ms | 33 of 33 | 0 of 111 |
+
+`lean` is the `identity.json` keys `"cursor": "off"`, `"live": {"enabled": false}` and `"record": {"screenshots": false, "flows": false}`. A click took 258 ms at the median before the changes and 231 ms with them, `browser_fill_form` 369 and 193 ms, and a click on a link to a page that changes every frame 11,167 and 703 ms. A call that only reads takes about as long as before (`browser_snapshot` 14 and 15 ms): it does not wait for the screenshot of the action before it. With a pause of 1 s before each call, one round of every task spent 11,237 ms in calls with `default` after the changes and 10,269 ms with `lean` before them. The per-task and per-tool times are in the docs page; the busy-page times come from `node bench/browser/wait-ceiling.mjs --before <build> --runs 5`.

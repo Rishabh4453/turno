@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { replaceFileSync } from "turno-core/paths";
-import type { BrowserContext, Page } from "patchright-core";
+import type { BrowserContext, CDPSession, Page } from "patchright-core";
 import type { IdentityRef } from "./engine.js";
 import { identityStateDir } from "./ids.js";
 import type { Redactor, VaultGuard } from "./redact.js";
@@ -37,6 +38,10 @@ import { parseSize } from "./units.js";
  * - No screenshot is taken of a page while it holds those values. There is no video: a video
  *   cannot leave the sign-in out.
  *
+ * A step's screenshot is taken after the call returns: the step is numbered and the vault
+ * guard's answer taken at the call, and the shot is written in the background, one at a time in
+ * step order. The next call, a saved trace and the end of the recording wait for it (`settled`).
+ *
  * Playwright writes a trace's raw files to the launch's `tracesDir` first; the host points it
  * at a folder of this identity, emptied after every trace, instead of the workspace.
  */
@@ -50,7 +55,59 @@ const DEFAULT_RECORD_BYTES = 200 * 1024 ** 2;
 const SECRET_LABEL = /password|one-time code|sensitive|passkey| secret /;
 
 const INDEX = "index.json";
+
+/** How long a step's screenshot may take: past it the step is kept without one. */
+const SHOT_TIMEOUT_MS = 5_000;
+
+/** A step's screenshot, as Chrome takes it (`Page.captureScreenshot`): the viewport only. */
+const SHOT = { format: "jpeg", quality: 60, optimizeForSpeed: true, captureBeyondViewport: false } as const;
+
 const TRACES_TMP = ".traces-tmp";
+
+/** The index's note for a step whose page a dialog held: no screenshot could be taken. */
+export const DIALOG_NOTE = "no screenshot: a dialog held the page";
+
+const VAULT_NOTE = "no screenshot: the page holds vault or sensitive values";
+
+/**
+ * A call that changes nothing on screen: its step is kept without a screenshot. Only the tab
+ * list for now: selecting, opening and closing a tab change what is shown.
+ */
+export function changesNothing(tool: string, args: Record<string, unknown>): boolean {
+  return tool === "browser_tabs" && args.action === "list";
+}
+
+/**
+ * A read the engine turns into events the page can answer, so it waits for the last step's
+ * screenshot as an action does: browser_read of the text on Camoufox, which has no CDP to read it
+ * with (`settledFor`'s `moves`).
+ */
+export function engineMoves(engine: string | undefined, tool: string, args: Record<string, unknown>): boolean {
+  return engine === "camoufox" && tool === "browser_read" && args.text === true;
+}
+
+/**
+ * The calls that do not wait for the last step's screenshot: they read the page or what the
+ * session logged, and none of them fills a value or changes what the page shows. What the host
+ * does around such a call can: bringing another tab to front, opening a tab or loading a parked
+ * one, and on Camoufox a text read dispatches events the page can answer. Then the call waits
+ * too (`settledFor`'s `moves`). Every other call waits for the shot, as stop, saving a trace and
+ * close do. browser_tabs is on it only as the list (`changesNothing`).
+ */
+const READS_ONLY: ReadonlySet<string> = new Set([
+  "browser_snapshot",
+  "browser_find",
+  "browser_read",
+  "browser_wait_for",
+  "browser_console_messages",
+  "browser_network_requests",
+  "browser_network_request",
+]);
+
+/** A call that goes on while the last step's screenshot is still being taken (`READS_ONLY`). */
+function goesOnDuringShot(tool: string, args: Record<string, unknown>): boolean {
+  return READS_ONLY.has(tool) || changesNothing(tool, args);
+}
 
 export function recordingsDir(id: string, env: NodeJS.ProcessEnv = process.env): string {
   return join(identityStateDir(id, env), "recordings");
@@ -285,6 +342,16 @@ export interface RecordingOptions {
    * the person typed since the last tool call joins the redactor and the search below finds it.
    */
   beforeSave?: () => Promise<void>;
+  /**
+   * The dialogs the host tracks: a page an open dialog holds (its own, or one of its popup or
+   * opener) cannot be captured until someone answers it, so its shot is skipped.
+   */
+  dialogs?: {
+    /** Whether a dialog holds `page` now. */
+    holds(page: Page): boolean;
+    /** Calls `then` when a dialog that holds `page` opens; returns what stops listening. */
+    opens(page: Page, then: () => void): () => void;
+  };
   now?: () => Date;
 }
 
@@ -316,6 +383,14 @@ export class Recording {
   private closed = false;
   /** The devtools recordings the agent runs now: turno's trace waits for them to stop. */
   private readonly devtools = new Set<string>();
+  /** The screenshots still to take and write, one at a time in step order, and the index writes. */
+  private shots: Promise<void> = Promise.resolve();
+  /** The index writes queued: only the last one queued writes. */
+  private indexWrites = 0;
+  /** Each page's CDP session for its screenshots; undefined where there is none (Camoufox). */
+  private readonly cdp = new WeakMap<Page, Promise<CDPSession | undefined>>();
+  /** The pages with a screenshot queued or under way, and how many each. */
+  private readonly shooting = new Map<Page, number>();
 
   private constructor(private readonly o: RecordingOptions) {
     const now = (o.now ?? (() => new Date()))();
@@ -412,6 +487,9 @@ export class Recording {
 
   /** Stops the trace and keeps the file, unless it holds a secret or passes the cap. */
   private async stopTrace(why: string): Promise<void> {
+    // Before a secret goes into a page, the user takes over or the browser closes, the shots of
+    // the steps before are on disk.
+    await this.settled();
     if (this.trace !== "on") return;
     this.trace = "paused";
     const name = `trace-${this.segment}.zip`;
@@ -520,13 +598,19 @@ export class Recording {
     this.devtools.delete(kind);
   }
 
-  /** After an action: one line in the index and, when asked, a screenshot. */
+  /**
+   * After an action: one line in the index and, when asked, a screenshot. It returns once the
+   * step is numbered and the vault guard has answered for the page; the shot is taken and
+   * written after, in the background (`settled` waits for it).
+   */
   async afterStep(step: {
     tool: string;
     element?: unknown;
     ok: boolean;
     page?: Page;
     screenshot: boolean;
+    /** Why the step gets no screenshot, when the host knows (`DIALOG_NOTE`). */
+    note?: string;
   }): Promise<void> {
     if (this.closed) return;
     const n = this.index.steps.length + 1;
@@ -534,25 +618,132 @@ export class Recording {
     if (typeof step.element === "string" && step.element) entry.element = clip(this.o.redactor.text(step.element), 120);
     const url = step.page ? plainUrl(step.page.url()) : undefined;
     if (url) entry.url = this.o.redactor.text(url);
-    if (this.o.settings.screenshots && step.screenshot && step.page) {
-      if (this.o.guard.holds(step.page)) entry.note = "no screenshot: the page holds vault or sensitive values";
-      else {
-        const shot = await step.page.screenshot({ type: "jpeg", quality: 60, timeout: 5_000 }).catch(() => undefined);
-        if (shot && this.room(shot.length)) {
-          const rel = join("steps", `${String(n).padStart(3, "0")}-${step.tool}.jpg`);
-          try {
-            mkdirSync(join(this.dir, "steps"), { recursive: true, mode: 0o700 });
-            writeFileSync(join(this.dir, rel), shot, { mode: 0o600 });
-            this.bytes += shot.length;
-            entry.screenshot = rel;
-          } catch {
-            /* best effort */
-          }
-        }
-      }
+    if (this.o.settings.screenshots && step.note) entry.note = step.note;
+    else if (this.o.settings.screenshots && step.screenshot && step.page) {
+      if (this.o.guard.holds(step.page)) entry.note = VAULT_NOTE;
+      else this.queueShot(step.page, entry);
     }
     this.index.steps.push(entry);
-    this.write();
+    this.writeLater();
+  }
+
+  /**
+   * Before a tool call: waits for the screenshots taken in the background (`settled`), unless the
+   * call only reads (`goesOnDuringShot`) and `moves` is false: true when what the host does around
+   * the call changes what a page shows (`READS_ONLY`). A call that waits after such a read waits
+   * for the same shots.
+   */
+  async settledFor(tool: string, args: Record<string, unknown>, moves = false): Promise<void> {
+    if (moves || !goesOnDuringShot(tool, args)) await this.settled();
+  }
+
+  /** True while a screenshot of a page other than `page` is queued or under way. */
+  shootingBesides(page: Page | undefined): boolean {
+    for (const shot of this.shooting.keys()) if (shot !== page) return true;
+    return false;
+  }
+
+  /** Waits for every screenshot taken in the background and the index write after them. */
+  async settled(): Promise<void> {
+    for (let queued = this.shots; ; queued = this.shots) {
+      await queued;
+      if (queued === this.shots) return;
+    }
+  }
+
+  private queue(task: () => Promise<void>): void {
+    this.shots = this.shots.then(task).catch(() => {});
+  }
+
+  /** Writes the index after what is queued now; a later write queued meanwhile replaces it. */
+  private writeLater(): void {
+    const mine = ++this.indexWrites;
+    this.queue(async () => {
+      if (mine === this.indexWrites) this.write();
+    });
+  }
+
+  /**
+   * The screenshot of a step whose page the vault guard did not hold at the call. It looks again
+   * when the shot runs: a page held by then gets none either.
+   */
+  private queueShot(page: Page, entry: StepEntry): void {
+    this.shooting.set(page, (this.shooting.get(page) ?? 0) + 1);
+    this.queue(async () => {
+      try {
+        await this.shot(page, entry);
+      } finally {
+        const left = (this.shooting.get(page) ?? 1) - 1;
+        if (left > 0) this.shooting.set(page, left);
+        else this.shooting.delete(page);
+      }
+    });
+  }
+
+  private async shot(page: Page, entry: StepEntry): Promise<void> {
+    if (this.closed || page.isClosed()) return;
+    if (this.o.guard.holds(page)) {
+      entry.note = VAULT_NOTE;
+      return;
+    }
+    const shot = await this.capture(page);
+    if (shot === DIALOG_NOTE) entry.note = DIALOG_NOTE;
+    if (typeof shot === "string" || !shot || !this.room(shot.length)) return;
+    const rel = join("steps", `${String(entry.n).padStart(3, "0")}-${entry.tool}.jpg`);
+    try {
+      await mkdir(join(this.dir, "steps"), { recursive: true, mode: 0o700 });
+      await writeFile(join(this.dir, rel), shot, { mode: 0o600 });
+      this.bytes += shot.length;
+      entry.screenshot = rel;
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /**
+   * The page's viewport as a JPEG; undefined when it fails or takes over 5 s, and `DIALOG_NOTE`
+   * when a dialog holds the page (one open now, or one that opens while the shot is taken): the
+   * capture would wait until someone answers it, and the next call that acts with it.
+   */
+  private async capture(page: Page): Promise<Buffer | typeof DIALOG_NOTE | undefined> {
+    const dialogs = this.o.dialogs;
+    if (dialogs?.holds(page)) return DIALOG_NOTE;
+    let timer: NodeJS.Timeout | undefined;
+    let stopListening: (() => void) | undefined;
+    const timeout = new Promise<typeof DIALOG_NOTE | undefined>((resolve) => {
+      timer = setTimeout(resolve, SHOT_TIMEOUT_MS, undefined);
+      stopListening = dialogs?.opens(page, () => resolve(DIALOG_NOTE));
+    });
+    try {
+      return await Promise.race([this.shoot(page).catch(() => undefined), timeout]);
+    } finally {
+      clearTimeout(timer);
+      stopListening?.();
+    }
+  }
+
+  /** Through a CDP session where the engine has one (Chrome), else through Playwright (Camoufox). */
+  private async shoot(page: Page): Promise<Buffer | undefined> {
+    let session = this.cdp.get(page);
+    if (!session) {
+      session = Promise.resolve()
+        .then(() => page.context().newCDPSession(page))
+        .catch(() => undefined);
+      this.cdp.set(page, session);
+    }
+    const cdp = await session;
+    if (!cdp) return await page.screenshot({ type: "jpeg", quality: 60, timeout: SHOT_TIMEOUT_MS });
+    try {
+      const { data } = await cdp.send("Page.captureScreenshot", SHOT);
+      return Buffer.from(data, "base64");
+    } catch {
+      // A session that failed is opened again for the next shot. This shot is skipped, not taken
+      // through Playwright's screenshot: on a page an open dialog holds, Chrome's capture fails
+      // at once and Playwright's would wait out the 5 s, and the next call that acts with it.
+      this.cdp.delete(page);
+      void cdp.detach().catch(() => {});
+      return undefined;
+    }
   }
 
   /** Before turno closes the browser: saves the trace. */
@@ -560,6 +751,7 @@ export class Recording {
     if (this.closed) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    await this.settled();
     await this.flushing;
     await this.stopTrace("when the browser closed");
     this.closed = true;

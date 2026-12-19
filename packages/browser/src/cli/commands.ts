@@ -29,7 +29,7 @@ import { SCRUB_DETAILS, SCRUB_JSON, scrub } from "./scrub.js";
 import { SITE_DATA_DETAILS, SITE_DATA_JSON, siteData } from "./site-data.js";
 import { BANDWIDTH_DETAILS, BANDWIDTH_JSON, bandwidth } from "./bandwidth.js";
 import { type BrowserCliHost, type CliDeps, type Ctx, context } from "./context.js";
-import { ACTION_NAMES, DO_JSON, browserDo, doDetails, doFlagNames, doSynopsis } from "./do.js";
+import { ACTION_NAMES, browserDo, doSub } from "./do.js";
 import * as flowCmd from "./flows.js";
 import * as ident from "./identity.js";
 import * as liveCmd from "./live.js";
@@ -533,7 +533,8 @@ async function dispatch(c: Ctx, sub: string, rest: string[], io: Io): Promise<nu
 
 /**
  * `<browser> <id> <action>`, the short form of `<browser> do <id> <action>`: taken when the first
- * word is not a subcommand and the second is an action. An identity named like a subcommand
+ * word is not a subcommand and the second is an action (`main.ts` takes it the same way, without
+ * this table, for the standalone program). An identity named like a subcommand
  * (`show`, `flows`) needs the long form, and the docs use the long form so a later subcommand can
  * never change what a written command does.
  */
@@ -542,7 +543,7 @@ function shortDo(args: readonly string[], subs: Record<string, Sub>): boolean {
   return (
     first !== undefined &&
     second !== undefined &&
-    !(first in subs) &&
+    !Object.hasOwn(subs, first) &&
     /^[a-z0-9][a-z0-9_-]*$/.test(first) &&
     ACTION_NAMES.includes(second)
   );
@@ -904,15 +905,7 @@ The live view's Hand back button does the same.`,
       flags: ["--url"],
       run: run("login"),
     },
-    do: {
-      summary: "one action on an identity's browser from the shell: open, snapshot, click, type, read...",
-      synopsis: doSynopsis(c),
-      details: doDetails(c),
-      ownHelp: true,
-      json: DO_JSON,
-      flags: doFlagNames(c),
-      run: (args, io) => browserDo(c, args, io),
-    },
+    do: doSub(c),
     bench: {
       summary: "check how each browser engine loads reference test pages and your URLs (asks first)",
       synopsis: "[--engine <name>]... [--url <url>]... [--only-urls] [--yes] [--json]",

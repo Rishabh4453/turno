@@ -18,10 +18,12 @@ import {
   jsonOutput,
   parseFlags,
   str,
+  type Sub,
 } from "turno-core/cli";
 import { HUMANIZE_LEVELS } from "../humanize.js";
-import { identityExists } from "../identities.js";
+import { identityExists } from "../ids.js";
 import { NOTE_HEADINGS } from "../notes.js";
+import { type ActionTiming, describeTiming } from "../timing.js";
 import { parseDuration } from "../units.js";
 import type { Ctx } from "./context.js";
 
@@ -39,7 +41,7 @@ import type { Ctx } from "./context.js";
  */
 
 /** `do --json`: one object per command. */
-export const DO_JSON = jsonOutput([
+const DO_JSON = jsonOutput([
   "identity",
   "server",
   "profile",
@@ -54,6 +56,7 @@ export const DO_JSON = jsonOutput([
   "notes",
   "error",
   "cpu",
+  "timing",
 ]);
 
 /** `do <id> tools --json`. */
@@ -63,6 +66,7 @@ const DO_TOOLS_JSON = jsonOutput(["identity", "tools", "refused"]);
 export interface ToolResult {
   content?: unknown;
   isError?: boolean | undefined;
+  _meta?: Record<string, unknown> | undefined;
 }
 
 /** One item of a tool result's content. */
@@ -870,7 +874,7 @@ const COMMON: FlagSpec = {
 export const ACTION_NAMES: readonly string[] = [...Object.keys(ACTIONS), ...Object.keys(LOCAL)];
 
 /** The flags of `do`, for completion: the common ones, the transport's, then the actions'. */
-export function doFlagNames(c: Ctx): string[] {
+function doFlagNames(c: Ctx): string[] {
   return [
     "--session",
     ...Object.keys(c.host.doTransport?.flags ?? {}).map((f) => `--${f}`),
@@ -885,8 +889,21 @@ export function doFlagNames(c: Ctx): string[] {
   ];
 }
 
-export function doSynopsis(_c: Ctx): string {
+function doSynopsis(_c: Ctx): string {
   return "<id> <action> [args] [--session <name>] [--json]";
+}
+
+/** The `do` subcommand of the group: its help and completion data, and `browserDo`. */
+export function doSub(c: Ctx): Sub {
+  return {
+    summary: "one action on an identity's browser from the shell: open, snapshot, click, type, read...",
+    synopsis: doSynopsis(c),
+    details: doDetails(c),
+    ownHelp: true,
+    json: DO_JSON,
+    flags: doFlagNames(c),
+    run: (args, io) => browserDo(c, args, io),
+  };
 }
 
 /** An action's summary, with the host's command names. */
@@ -899,7 +916,7 @@ function noTransport(c: Ctx): string {
   return `${c.names.browser} do cannot reach a browser here: run \`turno-browser do <id> <action>\` (through the identity's background server) or \`turno browser do <id> <action>\` (through turno's gateway).`;
 }
 
-export function doDetails(c: Ctx): string {
+function doDetails(c: Ctx): string {
   const t = c.host.doTransport;
   const actions = `Actions:
 ${columns(
@@ -919,7 +936,9 @@ snapshot; take a new one after the page changes.
 instead of the identity's, with no restart; the next command is back at the identity's.
 --metrics prints the CPU the action cost (cpu: lines): the tab's script, layout and style time, its
 long tasks, and its renderer process's busy time and JS heap, from Chrome's DevTools Performance
-domain; other engines refuse it.`;
+domain; other engines refuse it. A timing: line says where the call spent its time: the checks
+before it (guard), the pace's hold, the action, the wait after it (settle), what ran after the call
+(observe), the redactor over the result (serialize) and the result's size in tokens.`;
   if (!t) return `${noTransport(c)}\n\n${actions}\n\n${DO_OUTPUT}`;
   return `${t.help.intro}\n\n${actions}\n\n${t.help.session}\n\n${t.help.output}`;
 }
@@ -1117,6 +1136,8 @@ export async function browserDo(c: Ctx, args: string[], io: Io): Promise<number>
     // `--metrics`: the server's `### CPU` section, one line each.
     const cpuText = metrics ? sections(textOf(content)).get("CPU") : undefined;
     const cpu = cpuText === undefined ? null : cpuText.split("\n").map((l) => l.replace(/^- /, ""));
+    // And where the call spent its time, by phase, which the server puts in the result's `_meta`.
+    const timing = metrics ? ((result._meta?.timing as ActionTiming | undefined) ?? null) : null;
     if (json)
       emit(io, p, DO_JSON, {
         ...head,
@@ -1131,9 +1152,11 @@ export async function browserDo(c: Ctx, args: string[], io: Io): Promise<number>
         notes: r.notes,
         error: r.error,
         cpu,
+        timing,
       });
     printText(io, r, json, c.names.program);
     if (!json) for (const l of cpu ?? []) io.out(`cpu: ${l}`);
+    if (!json && timing) io.out(`timing: ${describeTiming(timing)}`);
     const hint = !json && r.error ? errorHint(r.error, b, id) : undefined;
     if (hint) io.err(`hint: ${hint}`);
     return r.ok ? Exit.ok : Exit.failure;

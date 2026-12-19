@@ -203,6 +203,15 @@ Another click, a hover or a drag under the target's own label is refused at once
 `ELEMENT_READONLY` is for typing only: a click on a read-only field (a date
 field that opens its picker) runs, and when it fails, the error says what kept it, as for any element.
 
+A click, a hover or a drag whose time runs out while Playwright is already sending it, on a target
+that had passed its checks (visible and stable, and enabled for a click), is not an element failure.
+The error says the page had not taken the whole action when the time ran out (a busy machine, or a
+script of the page holding it), that the press (for a hover, the pointer) may have reached the page
+and the action may still have run, and to take a snapshot (`browser_snapshot`) before trying again.
+When an element covers the target by then (one the action may have opened, such as a dialog), the
+error names it instead of reporting `ELEMENT_COVERED`. It carries no element code, so a step of
+`browser_batch` reports it as `TIMEOUT`.
+
 Two timeouts are not failures, and are answered as done:
 
 - The click was done and the page it started loading has not answered when the action timeout
@@ -282,19 +291,34 @@ fixed 500 ms. The most it can take is the longest Playwright's wait can ever be,
 Playwright would have waited on that page: `settle` (500 ms by default) when the action started
 no request; with requests, `settle`, up to 5 s for them and `settle` again; after a navigation,
 or once the action opened a popup, `settle`, up to 10 s and `settle` again (after a navigation
-one `settle` longer than Playwright, which returns once the page reaches `load`). A page that changes
-its DOM on every animation frame never looks done, so the wait runs to that limit. On a local
-page whose text changes every frame (2026-11-30, Chrome 158 headless, load average about 4, three clicks each, against
-612479e, the commit before this wait), a click that sent one quick request took about 6.1 s
-against Playwright's 1.1 s, and a click on a link to such a page about 11.2 s against 0.6 s; on
-calm pages the same clicks took about 0.24 s against 1.1 and 0.6 s
-([2026-11-30-m3-16gb-browser-wait-ceiling.json](https://github.com/wimo-dev/turno/blob/turno-browser%400.13.1/bench/results/2026-11-30-m3-16gb-browser-wait-ceiling.json),
+one `settle` longer than Playwright, which returns once the page reaches `load`).
+
+What the page changes on its own does not count: a part of a node (its text and children, or one
+attribute) that the page kept changing before the action's first click, key, wheel or fill, such
+as a clock, a ticker or a carousel; and on a page the action navigated to or opened, a part once
+it has changed in every frame, or every other one, for 500 ms. Nodes the action adds to a node's
+children always count, and so does a change the action makes to another part of a node that was
+already changing. An action that only replaces children of a node the page was already changing,
+one removed for each one added, as a list that rotates its items does, looks like the page's own
+change: wait for what it shows with `browser_wait_for`. A part the action
+before started changing still counts for the next one, so a click that goes on changing what the
+click before it started is still waited for; the action after that leaves it out. The sample of the page before the action and the check
+after it run in an isolated world the page cannot see. A part that a hover animation changes
+during the cursor's glide to the target, in two frames or more before the press, counts as the
+page's own. Every change counts in a child frame, on a hidden page, after an action with no
+click, key, wheel or fill (a hover), and on a page that starts changing only after the action:
+such a page that never stops changing runs the wait to that limit. Before this rule, on a local
+page whose text changes every frame (Chrome 158 headless, load average about 4, three clicks
+each, against 612479e, the commit before this wait), a click that sent one quick request took
+about 6.1 s against Playwright's 1.1 s, and a click on a link to such a page about 11.2 s against
+0.6 s; on calm pages the same clicks took about 0.24 s against 1.1 and 0.6 s
+([bench result](https://github.com/wimo-dev/turno/blob/turno-browser%400.13.1/bench/results/2026-11-30-m3-16gb-browser-wait-ceiling.json),
 `bench/browser/wait-ceiling.mjs`). On nine of the evaluation suite's ten tasks (all but the
 dialog task), five rounds, the commit that brought this wait against its parent (e2e3b8c against
-612479e, one commit with nothing between them; 2026-11-30, Chrome 158 headless, load average
-about 13 at the start) took a click from 842 to 419 ms at the median and from 1,424 to 618 ms at
-the 95th percentile
-([2026-11-30-m3-16gb-browser-eval-wait-isolated.json](https://github.com/wimo-dev/turno/blob/turno-browser%400.13.1/bench/results/2026-11-30-m3-16gb-browser-eval-wait-isolated.json)).
+612479e, one commit with nothing between them; Chrome 158 headless, load average about 13 at the
+start) took a click from 842 to 419 ms at the median and from 1,424 to 618 ms at the 95th
+percentile
+([bench result](https://github.com/wimo-dev/turno/blob/turno-browser%400.13.1/bench/results/2026-11-30-m3-16gb-browser-eval-wait-isolated.json)).
 That commit also changed three other things: the stable error codes (they run on the overlay
 task's one expected error, five tokens longer), popups that close themselves (the popup task's
 popup does), and skipping the field read, agent cursor, recording screenshot and passkey probe
@@ -302,8 +326,20 @@ while a dialog is open (the dialog task was left out, so that one never runs).
 `"settle": "100ms"` in `identity.json`
 (`turno-browser set school --settle 100ms`) lowers that limit (Playwright's own
 `--timeout-settle` wins over it). A change a page makes later on a timer, with no request, may
-not be in the result yet: wait for it with `browser_wait_for`. Camoufox and read mode keep
+not be in the result yet: wait for it with `browser_wait_for`, as `browser_click`'s description
+tells the agent. Camoufox and read mode keep
 Playwright's wait.
+
+On the same pages with the rule above (`node bench/browser/wait-ceiling.mjs --before <build> --runs
+5`: the build before it, `96874153`, against the build with it; Chrome 159 headless on a devbox, a
+Linux server with 8 cores), a click that sent one quick request took 6,134 ms at the median before
+and 234 ms with it, a click on a link to such a page 11,167 and 703 ms, and a click that sent no
+request 633 and 190 ms. The two builds differ in more than this rule (a call also returns before
+its recording screenshot is taken), so those times include that. On calm pages the same clicks took
+251 and 235 ms (one request) and 250 and 221 ms (a link). With less work after the wait to hide it,
+a change the page writes on a timer shows in the result less often: with a 150 ms timer the result
+held the change in 0 of 5 clicks on a page that changes every frame, against 5 of 5 before; on a
+calm page it held it in 0 of 5 with both builds.
 
 `browser_press_key` (and `do <id> press`) with one character the keyboard layout has no key for,
 such as `é`, `ñ` or `ü`, types it instead of failing: a text field with the focus gets one `input`
@@ -541,6 +577,16 @@ of a page: past that, new ones are not seen. For an action that navigates, only 
 tasks count. A page a dialog holds does not answer within 2 s: the action runs, and the report says
 `not measured`. It needs Chrome, attach mode included: on another engine, and before the session
 has a tab, the action does not run and the command says why.
+
+`--metrics` also prints a `timing:` line (`timing` in `--json`, the result's `_meta.timing` for a
+client that asks with `_meta.metrics`) that says where the call spent its time, in milliseconds
+rounded to 0.1: `guard` (the checks before the call and the ones after it: sensitive fields, the
+policy, the pace, the stored session values, a covered element), `paceHold` (the time the pace held
+a navigation for its slot), `action` (the tool itself), `settle` (the wait after an action for the
+page to be done with it), `observe` (what runs after the call), `serialize` (the redactor over the
+result) and `resultTokens` (the result's size, at four characters a token). A phase the call never
+ran is left out, and the phases leave out the time they do not cover, such as the wait for another
+call's turn on the tab.
 
 `pdf` calls `browser_pdf_save` with its [print options](#pdfs) as flags: `--format`, `--landscape`,
 `--margin` (one length for all four sides, or `top,right,bottom,left`), `--scale`, `--page-ranges`,
