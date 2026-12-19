@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { BrowserFunctions } from "../../src/api.js";
 import { standaloneHost } from "../../src/cli/context.js";
-import { pasteIn } from "../../src/cli/setup.js";
+import { pasteIn, shellLine } from "../../src/cli/setup.js";
 import { runDoctor } from "../../src/doctor.js";
 import { extensionFolder, relativeFolderProblem } from "../../src/extensions.js";
 import { identityStateDir } from "../../src/ids.js";
@@ -35,6 +35,14 @@ function folder(name: string, version = 3, release = "1.0"): string {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "manifest.json"), JSON.stringify({ manifest_version: version, name, version: release }));
   return dir;
+}
+
+/** Replaces `from` in a file with `to`, read literally; throws when the file has no `from`. */
+function edit(file: string, from: string, to: string): void {
+  const text = readFileSync(file, "utf8");
+  const edited = text.replace(from, () => to);
+  if (edited === text) throw new Error(`${file} has no ${from}`);
+  writeFileSync(file, edited);
 }
 
 async function show(host = standaloneHost()): Promise<string> {
@@ -114,7 +122,7 @@ describe("the person's own extensions on the command line", () => {
 
   it("a listed folder with no record warns that whether it changed is unknown", async () => {
     const [one, two] = [folder("one"), folder("two")];
-    const unrecorded = `one 1.0 (${one}) is not recorded: whether it changed since it was set is unknown; run${pasteIn()} turno-browser set work --extension ${one} to record it`;
+    const unrecorded = `one 1.0 (${one}) is not recorded: whether it changed since it was set is unknown; run${pasteIn()} turno-browser set work --extension ${shellLine([one])} to record it`;
     // Listed before records were kept: identity.json alone.
     api.writeIdentitySettings("work", { extensions: [one] }, sb.env);
     expect(await show()).toContain(unrecorded);
@@ -135,7 +143,8 @@ describe("the person's own extensions on the command line", () => {
     const one = folder("one");
     await json(["work", "--extension", one]);
     const records = join(identityStateDir("work", sb.env), "extensions.json");
-    writeFileSync(records, readFileSync(records, "utf8").replace(`"${one}"`, `"${one}/"`));
+    // As JSON spells them: a Windows folder's backslashes are escaped in the file.
+    edit(records, JSON.stringify(one), JSON.stringify(`${one}/`));
     api.writeIdentitySettings("work", { extensions: [`${one}/`] }, sb.env);
     expect(await show()).toContain(`one 1.0 (${one}/)`);
     expect(await show()).not.toContain("is not recorded");
@@ -146,7 +155,9 @@ describe("the person's own extensions on the command line", () => {
     const one = folder("one");
     await json(["work", "--extension", one]);
     const file = api.checkIdentitySettings("work", sb.env).path;
-    writeFileSync(file, readFileSync(file, "utf8").replace(`"${one}"`, `"${one}", "${one}/"`));
+    // As JSON spells them: a Windows folder's backslashes are escaped in the file.
+    const [plain, slashed] = [JSON.stringify(one), JSON.stringify(`${one}/`)];
+    edit(file, plain, `${plain}, ${slashed}`);
     expect(api.checkIdentitySettings("work", sb.env).problems).toContain("extensions names a folder twice");
   });
 
@@ -182,8 +193,16 @@ describe("the person's own extensions on the command line", () => {
       names: { ...STANDALONE_NAMES, identity: (sub: string, id: string) => `turno identity ${sub} browser:${id}` },
     };
     expect(await show(turno)).toContain(
-      `run${pasteIn()} turno identity set browser:work --extension ${one} to record it`,
+      `run${pasteIn()} turno identity set browser:work --extension ${shellLine([one])} to record it`,
     );
+  });
+
+  it("the hint quotes a folder whose path has a ~, as a Windows short name such as RUNNER~1 has", async () => {
+    const short = folder("RUNNER~1");
+    api.writeIdentitySettings("work", { extensions: [short] }, sb.env);
+    expect(shellLine([short], "win32")).toBe(`'${short}'`);
+    expect(shellLine([short], "linux")).toBe(`'${short}'`);
+    expect(await show()).toContain(`run${pasteIn()} turno-browser set work --extension '${short}' to record it`);
   });
 
   it("doctor prints one line per extension, and warns when one changed, is missing or cannot be read", async () => {
@@ -198,7 +217,10 @@ describe("the person's own extensions on the command line", () => {
       `warn extension one 2.0 (${one}) changed since it was set: then one 1.0, now one 2.0`,
       `warn extension ${two} does not exist`,
     ]);
-    chmodSync(join(one, "manifest.json"), 0o200);
-    expect((await doctor())[0]).toMatch(/^warn extension the manifest.json of .* cannot be read \(EACCES\)/);
+    // On Windows chmod only sets the read-only attribute: a 0o200 file stays readable.
+    if (process.platform !== "win32") {
+      chmodSync(join(one, "manifest.json"), 0o200);
+      expect((await doctor())[0]).toMatch(/^warn extension the manifest.json of .* cannot be read \(EACCES\)/);
+    }
   });
 });
