@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next";
+import { landingCopy } from "@/components/browser-landing/copy";
 import { i18n } from "@/lib/i18n";
-import { localePath, SITE } from "@/lib/layout.shared";
+import { localePath, SITE, SITE_NAME } from "@/lib/layout.shared";
+import { productOf } from "@/lib/products";
 
 /*
  * The metadata shared by every page: the root layout's fields and the links that place a page
@@ -8,22 +10,21 @@ import { localePath, SITE } from "@/lib/layout.shared";
  * page can use it without importing the layout's styles.
  */
 
-const DESCRIPTION: Record<string, string> = {
-  en: "Switch accounts. Keep everything else. The same session continues on your other account, with all its context, its MCP servers already signed in and its browser still logged in.",
-  es: "Cambia de cuenta. Conserva todo lo demás. La misma sesión continúa en tu otra cuenta, con todo su contexto, sus servidores MCP ya con sesión iniciada y su navegador todavía con la sesión abierta.",
-};
+/** The site's description: the home page's, turno browser's landing. */
+function description(lang: string): string {
+  return landingCopy(lang).meta.description;
+}
 
 /** The Open Graph fields of the whole site, which a page without its own card shows. */
 function siteOpenGraph(lang: string): NonNullable<Metadata["openGraph"]> {
-  const description = DESCRIPTION[lang] ?? DESCRIPTION.en!;
-  return { siteName: "turno", type: "website", description, images: ["/social-preview.png"] };
+  return { siteName: SITE_NAME, type: "website", description: description(lang), images: ["/social-preview.png"] };
 }
 
 export function rootMetadata(lang: string): Metadata {
   return {
     metadataBase: new URL(SITE),
-    title: { default: "turno", template: "%s · turno" },
-    description: DESCRIPTION[lang] ?? DESCRIPTION.en!,
+    title: { default: SITE_NAME, template: `%s · ${SITE_NAME}` },
+    description: description(lang),
     icons: {
       icon: [{ url: "/icon.svg", type: "image/svg+xml" }],
       apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
@@ -41,6 +42,19 @@ export const rootViewport: Viewport = {
     { media: "(prefers-color-scheme: dark)", color: "#0b0b12" },
   ],
 };
+
+/**
+ * The title Next prints for a content page, given its path without the language prefix. A title
+ * that names turno browser stands alone. A page of turno, the CLI, outside troubleshooting and the
+ * blog, ends in "· turno" instead of the site's name, unless its title already says turno. Any
+ * other page takes the site's template.
+ */
+export function pageTitle(title: string, path: string): string | { absolute: string } {
+  if (/turno[- ]browser/i.test(title)) return { absolute: title };
+  const ofCli = productOf(path) === "turno" && !/^\/(docs\/troubleshooting|blog)(\/|$)/.test(path);
+  if (!ofCli) return title;
+  return { absolute: /\bturno\b/i.test(title) ? title : `${title} · turno` };
+}
 
 /**
  * Where a page lives: the address search engines and social cards should use for its content,
@@ -65,9 +79,9 @@ export function withLinks(metadata: Metadata, lang: string, links: PageLinks): M
 }
 
 /**
- * The metadata of a landing page (the home page, the turno-browser page): each one is written in
- * every language at the same path, so it links its own address and the other languages, with
- * English as the default for readers of any other language.
+ * The metadata of a landing page (the home page): it is written in every language at the same
+ * path, so it links its own address and the other languages, with English as the default for
+ * readers of any other language.
  */
 export function landingMetadata(lang: string, path: string, metadata: Metadata = {}): Metadata {
   const languages: Record<string, string> = Object.fromEntries(i18n.languages.map((code) => [code, localePath(code, path)]));
