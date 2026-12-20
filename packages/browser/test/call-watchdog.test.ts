@@ -58,13 +58,19 @@ async function timed(client: Client, name: string, args: Record<string, unknown>
 
 /**
  * Opens `url` and waits until it loaded. Under a short call limit the first call, which also starts
- * Chrome, can end at the limit while its navigation goes on in the browser. A second navigation of
+ * Chrome, can end at the limit: before its navigation began (then it is not run, and is called
+ * again), or while its navigation goes on in the browser. A second navigation of
  * the tab only starts once that one ends, so calling browser_navigate again is never quicker: it
  * meets the same limit while the first is still loading. The tab list answers meanwhile, so this
  * reads it until the tab shows the page, with its title.
  */
 async function open(client: Client, url: string): Promise<void> {
-  const nav = await timed(client, "browser_navigate", { url });
+  let nav = await timed(client, "browser_navigate", { url });
+  // Answered before its navigation began: that one never runs, so the tab is asked again.
+  for (let i = 1; i < 3 && nav.text.includes("browser_navigate was not run"); i++)
+    nav = await timed(client, "browser_navigate", { url });
+  if (nav.text.includes("browser_navigate was not run"))
+    throw new Error(`${url} did not open in 3 calls; the last answer: ${nav.text}`);
   if (!nav.isError) return;
   expect(nav.text, "only the call limit ends the navigation").toContain("browser_navigate did not finish within");
   const deadline = Date.now() + 60_000;
@@ -260,7 +266,10 @@ describe.skipIf(reason !== undefined)(
       const client = await start({ TURNO_BROWSER_CALL_TIMEOUT: "2s" });
       await open(client, `${web.url}/fetch-hang`);
       hangs = 0;
-      const stuck = await timed(client, "browser_click", { target: "#send" });
+      let stuck = await timed(client, "browser_click", { target: "#send" });
+      // Answered before its action began, on a slow machine: that click never runs, so it is asked again.
+      for (let i = 1; i < 3 && stuck.text.includes("browser_click was not run"); i++)
+        stuck = await timed(client, "browser_click", { target: "#send" });
       expect([stuck.isError, stuck.ms < 15_000], stuck.text).toEqual([true, true]);
       // What held the wait: the click's request, sent and never answered.
       expect(hangs).toBe(1);
@@ -366,7 +375,10 @@ describe.skipIf(reason !== undefined)(
       onTestFinished(() => web.close());
       const client = await start({ TURNO_BROWSER_CALL_TIMEOUT: "5s" });
       // The first call starts Chrome too; the alert can answer it, and tab 0 shows it either way.
-      await timed(client, "browser_navigate", { url: `${web.url}/alert` });
+      // Answered before its navigation began, it never runs: it is called again, 3 times at most.
+      let first = await timed(client, "browser_navigate", { url: `${web.url}/alert` });
+      for (let i = 1; i < 3 && first.text.includes("browser_navigate was not run"); i++)
+        first = await timed(client, "browser_navigate", { url: `${web.url}/alert` });
       for (let i = 0; i < 40; i++) {
         if ((await timed(client, "browser_tabs", { action: "list" })).text.includes("Left open")) break;
         await new Promise((r) => setTimeout(r, 50));
