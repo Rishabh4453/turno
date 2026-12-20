@@ -16,8 +16,7 @@ import type { UpstreamTab } from "./upstream.js";
  * - after a navigation of the top document, it has committed and reached `DOMContentLoaded`;
  * - no element, attribute or text of the page changed for two animation frames (a frame or 50 ms,
  *   whichever comes first: a page behind its popup draws few frames; a hidden one draws none, so
- *   Node counts 16 ms ticks for it; a 50 ms tick with no frame since the last one counts only
- *   once the page has drawn none for 300 ms), leaving out what the page changes on its own: a part of a
+ *   Node counts 16 ms ticks for it), leaving out what the page changes on its own: a part of a
  *   node it kept changing before the action's first input (a clock, a ticker, a carousel) and the
  *   previous action's checks did not count as that action's, or, in a document the action
  *   navigated to or opened, one that has changed in every frame (or every other one) for 500 ms.
@@ -710,18 +709,18 @@ class ActionWatch {
     this.actionEnd = performance.now();
     const stop = () => this.ended(halt) !== undefined;
     const end = (): SettleReport => this.report(this.ended(halt) ?? "unsettled");
-    const check = (bound: number) =>
-      domQuiet(this.page, Math.max(0, bound - performance.now()), this.timings.quietFrames, stop, this.sample);
-    // Set once a check ended busy before a request heard after it began raised the ceiling.
-    let heardLate = false;
     while (!stop()) {
       // The DOM check runs while the network settles: on a page that reacts at once both end
-      // within a few frames. After a request heard late, it waits for the requests instead.
-      let before = this.activity;
+      // within a few frames.
+      const before = this.activity;
       this.phase = "requests";
-      // The ceiling as the check begins: a request heard after that raises it.
-      let bound = this.ceiling();
-      let dom = heardLate ? undefined : check(bound);
+      const dom = domQuiet(
+        this.page,
+        Math.max(0, this.ceiling() - performance.now()),
+        this.timings.quietFrames,
+        stop,
+        this.sample,
+      );
       while (!stop() && !this.networkDone(performance.now())) {
         const now = performance.now();
         const grace = Math.min(this.timings.grace, this.settle);
@@ -742,13 +741,6 @@ class ActionWatch {
         this.committed = false;
         this.bump();
       }
-      if (!dom) {
-        // The time an action that starts no request gets, from now that its requests are done,
-        // and not past the ceiling.
-        before = this.activity;
-        bound = Math.min(this.ceiling(), performance.now() + this.timings.quietCap);
-        dom = check(bound);
-      }
       this.phase = "dom";
       const quiet = await untilStop(dom, stop);
       if (stop()) return end();
@@ -762,14 +754,8 @@ class ActionWatch {
         if (popups === "gone") await this.next(16);
         continue;
       }
-      if (quiet === "busy") {
-        // The page was busy until the ceiling (an endless animation), or for its time once a
-        // request heard late was done.
-        if (heardLate || this.ceiling() <= bound) return this.report("unsettled");
-        // The check began before the action's request was heard, with the ceiling of an action
-        // that starts none: it looks again once the requests are done.
-        heardLate = true;
-      }
+      // The page was busy until the ceiling (an endless animation).
+      if (quiet === "busy") return this.report("unsettled");
       if (quiet === "gone") await this.next(16);
     }
     return end();
@@ -1017,11 +1003,7 @@ function sampleStart(id: number): boolean {
  * Runs in the utility world of a frame: resolves `true` once no node of the document (or of an
  * open shadow root in it) changed for `frames` animation frames, `false` at `maxMs`. A frame is
  * the next animation frame or a 50 ms timer, whichever comes first, then a message the check
- * posts to itself (`next`): a page behind its own popup may get one frame a second. A tick the
- * timer brought, with no animation frame since the tick before, counts toward `frames` only once
- * the page has drawn no frame for `FRAMELESS_MS` (300 ms): a page that changes in its animation
- * frames changes nothing while they are held back, so a stall of the compositor would otherwise
- * look still. A hidden page
+ * posts to itself (`next`): a page behind its own popup may get one frame a second. A hidden page
  * draws no frames and Chrome runs its timers once a second, so when the page is hidden, or goes
  * hidden, it resolves `"hidden"` and leaves its count of changes in the utility world
  * (`__turnoStill`, under `id`) for Node to read every 16 ms (`stillHidden`). Self-contained, as
@@ -1035,10 +1017,10 @@ function sampleStart(id: number): boolean {
  *   changed in two frames or more before the action's first input, unless the previous action's
  *   checks counted it as that action's own (`ownRead`);
  * - in a document no action sampled (`NEW_DOCUMENT`, or a navigation replaced the one sampled), a
- *   part once it has changed in every frame the page draws, or every other one (a 30 fps
- *   animation), for `STREAK_MS` and `STREAK_CHANGES` times. The runs are kept on the document's
- *   mark, so the action's later checks go on with them when the part last changed less than
- *   `RUN_GAP_MS` before (within one check, a long task of the page does not end a run);
+ *   part once it has changed in every frame, or every other one (a 30 fps animation), for
+ *   `STREAK_MS`. The runs are kept on the document's mark, so the action's later checks go on with
+ *   them when the part last changed less than `RUN_GAP_MS` before (within one check, a long task
+ *   of the page does not end a run);
  * - never a change that adds nodes: a node that gained children in one batch of changes, net of
  *   those it lost (a rotating item swapped for a new one gains none);
  * - nothing when the sample did not start in time, did not end at an input event, or another
@@ -1050,7 +1032,7 @@ function sampleStart(id: number): boolean {
  * new document, once the check ends quiet, not cut at its ceiling or hidden. A check that counts
  * every change keeps every part it saw change.
  */
-export function stillFor({
+function stillFor({
   frames,
   maxMs,
   id,
@@ -1062,16 +1044,14 @@ export function stillFor({
   sample?: { id: number; trusted: boolean };
 }): Promise<boolean | "hidden"> {
   const FRAME_FALLBACK_MS = 50;
-  const FRAMELESS_MS = 300;
   const SAMPLE_FRAMES = 2;
   const STREAK_MS = 500;
-  const STREAK_CHANGES = 5;
   const RUN_GAP_MS = 150;
   return new Promise((resolve) => {
     const record = { changes: 0 };
     type Parts = WeakMap<Node, Map<string, { n: number }>>;
     type Own = WeakMap<Node, Set<string>>;
-    type Runs = WeakMap<Node, Map<string, { start: number; last: number; lastAt: number; count: number }>>;
+    type Runs = WeakMap<Node, Map<string, { start: number; last: number; lastAt: number }>>;
     let mode: "all" | "sample" | "streak" = "all";
     let parts: Parts | undefined;
     let ownRead: Own | undefined;
@@ -1229,21 +1209,15 @@ export function stillFor({
     timer = setTimeout(() => finish(false), maxMs);
     let calm = 0;
     let seen = 0;
-    // Whether an animation frame ran since the last tick, and when the last one ran.
-    let framed = false;
-    let lastFrame = performance.now();
     const tick = () => {
       if (done) return;
       if (mode !== "all") {
-        // A part that changed in this tick counts until its run is `STREAK_MS` long and holds
-        // `STREAK_CHANGES` changes, so a few changes far apart are not an animation. A run goes on
+        // A part that changed in this tick counts until its run is `STREAK_MS` long. A run goes on
         // through one tick without a change (a 30 fps animation, a 33 ms timer); two end it, and so
         // does a pause of `RUN_GAP_MS` between the action's checks, whose ticks it does not see.
         // Within one check a long task of the page (hydration) is no such pause: the run goes on.
-        // A tick with no frame and no change is not counted: a page that draws a frame every 150 ms
-        // gets two or three of them between its changes, which would end every run.
         const now = performance.now();
-        const n = framed || changed.size > 0 ? ++ticks.n : ticks.n;
+        const n = ++ticks.n;
         for (const [node, set] of changed) {
           let mine = runs.get(node);
           if (!mine) {
@@ -1255,9 +1229,8 @@ export function stillFor({
             const carried = run && run.last < firstTick;
             const goesOn = run && run.last >= n - 2 && (!carried || now - run.lastAt < RUN_GAP_MS);
             const start = goesOn ? run.start : now;
-            const count = goesOn ? run.count + 1 : 1;
-            mine.set(part, { start, last: n, lastAt: now, count });
-            if (now - start < STREAK_MS || count < STREAK_CHANGES) {
+            mine.set(part, { start, last: n, lastAt: now });
+            if (now - start < STREAK_MS) {
               real = true;
               keep(counted, node, part);
             } else {
@@ -1270,15 +1243,10 @@ export function stillFor({
         if (real) record.changes++;
         real = false;
       }
-      // A tick with no frame since the last one is still only once the page has drawn nothing for
-      // `FRAMELESS_MS`: a page that changes in its frames changes nothing while the compositor
-      // holds them back, so the timer alone would find it still. A hidden page draws no frame.
-      const counts = framed || document.visibilityState === "hidden" || performance.now() - lastFrame >= FRAMELESS_MS;
-      framed = false;
       if (record.changes !== seen) {
         seen = record.changes;
         calm = 0;
-      } else if (counts) calm++;
+      } else calm++;
       if (calm >= frames) finish(true);
       else next();
     };
@@ -1302,11 +1270,7 @@ export function stillFor({
         tick();
       };
       fallback = setTimeout(once, FRAME_FALLBACK_MS);
-      requestAnimationFrame(() => {
-        framed = true;
-        lastFrame = performance.now();
-        once();
-      });
+      requestAnimationFrame(once);
     };
     if (document.visibilityState === "hidden") hide();
     else next();

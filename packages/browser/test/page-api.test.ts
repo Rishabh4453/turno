@@ -1,4 +1,3 @@
-import { readFileSync, readdirSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import { type Browser, type Dialog, type Page, chromium } from "patchright-core";
 import {
@@ -14,17 +13,12 @@ import {
   tableOfContents,
 } from "turno-browser/page";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type SettleFrame, installAdaptiveWait, isolates, stillFor } from "../src/action-wait.js";
+import { type SettleFrame, installAdaptiveWait, isolates } from "../src/action-wait.js";
 import { chromeEnv } from "../src/settings.js";
 import type { UpstreamTab } from "../src/upstream.js";
 import { applyDelta } from "./helpers/apply-delta.js";
 import { chromeUnavailable } from "./helpers/chrome.js";
 import { type Sandbox, sandbox } from "./helpers/sandbox.js";
-
-/** Checks a wait's report against `want`, and shows the whole report when it does not match. */
-function expectReport(report: SettleReport | undefined, want: Partial<SettleReport>, label?: string): void {
-  expect(report, `${label ? `${label}: ` : ""}${JSON.stringify(report)}`).toMatchObject(want);
-}
 
 // A Playwright (patchright) page is a SettlePage as it is, with no cast: checked by tsc.
 const settlePage = (page: Page): SettlePage => page;
@@ -196,15 +190,15 @@ describe("settleAfter's options without a browser", () => {
       isClosed: () => false,
       waitForLoadState: async () => {},
     } as unknown as SettlePage;
-    let report: SettleReport | undefined;
+    let outcome: string | undefined;
     await settleAfter(page, async () => {}, {
       settle: 3_000,
       onReport: (r) => {
-        report = r;
+        outcome = r.outcome;
       },
     });
     ended = true;
-    expectReport(report, { outcome: "settled" });
+    expect(outcome).toBe("settled");
     // The child's check comes back after the wait; its reads end at once, not at the ceiling.
     await release;
     expect(reads.after).toBe(0);
@@ -230,13 +224,13 @@ describe("settleAfter's options without a browser", () => {
       isClosed: () => false,
       waitForLoadState: async () => {},
     } as unknown as SettlePage;
-    let report: SettleReport | undefined;
+    let outcome: string | undefined;
     await settleAfter(page, async () => {}, {
       onReport: (r) => {
-        report = r;
+        outcome = r.outcome;
       },
     });
-    expectReport(report, { outcome: "settled" });
+    expect(outcome).toBe("settled");
     expect(calls.map((c) => c.name)).toEqual(["stillFor"]);
     expect(calls.every((c) => c.args <= 2)).toBe(true);
   });
@@ -328,26 +322,6 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     });
   };
 
-  /** `page` as the wait sees it when each request event reaches it `ms` late, as on a busy machine. */
-  const hearsRequestsLate = (page: Page, ms: number): Page => {
-    const heard = new Map<(...a: never[]) => unknown, (...a: never[]) => unknown>();
-    return new Proxy(page, {
-      get(target, key) {
-        if (key === "on" || key === "off")
-          return (event: string, listener: (...a: never[]) => unknown) => {
-            if (event !== "request")
-              return (target[key] as (e: string, l: unknown) => unknown).call(target, event, listener);
-            if (key === "off") return target.off("request", (heard.get(listener) ?? listener) as never);
-            const later = (...a: never[]) => void setTimeout(() => listener(...a), ms);
-            heard.set(listener, later);
-            return target.on("request", later as never);
-          };
-        const value = Reflect.get(target, key, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-  };
-
   it("ends a click on a page that changes every frame as soon as the click's own request and DOM change are done", async () => {
     const page = await browser.newPage();
     await busySite(page, {
@@ -357,24 +331,8 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     const reports: SettleReport[] = [];
     await settleAfter(page, () => page.click("button"), { onReport: (r) => reports.push(r) });
     expect(await page.textContent("#o")).toBe("done");
-    expectReport(reports[0], { outcome: "settled", requests: 1 });
+    expect(reports[0]).toMatchObject({ outcome: "settled", requests: 1 });
     expect(reports[0]!.ms).toBeLessThan(1_500);
-    await page.close();
-  });
-
-  it("ends a click that keeps the page changing for good about 500 ms after its request, when it hears that request late", async () => {
-    const page = await browser.newPage();
-    await busySite(page, {
-      "/": `<button onclick="const t = document.getElementById('t'); (function f() { t.textContent = String(Number(t.textContent) + 1); requestAnimationFrame(f); })(); fetch('/api')">Go</button><p id="t">0</p>`,
-    });
-    await page.goto("https://app.test/");
-    const reports: SettleReport[] = [];
-    await settleAfter(hearsRequestsLate(page, 60), () => page.click("button"), { onReport: (r) => reports.push(r) });
-    // The page never stops: after the first check, it gets 500 ms once the request is done, not
-    // the 6 s the request brought.
-    expectReport(reports[0], { outcome: "unsettled", cause: "dom", requests: 1, ceilingMs: 6_000 });
-    expect(reports[0]!.ms, JSON.stringify(reports[0])).toBeGreaterThanOrEqual(900);
-    expect(reports[0]!.ms, JSON.stringify(reports[0])).toBeLessThan(3_000);
     await page.close();
   });
 
@@ -387,7 +345,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     expect(page.url()).toBe("https://app.test/busy");
     // Settled, not cut at the ceiling of 11 s; the new page's text counts for its first frames,
     // so this takes a few more than on a still page (about 0.2 s on a laptop).
-    expectReport(reports[0], { outcome: "settled", navigated: true });
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
     expect(reports[0]!.ms).toBeLessThan(5_000);
     await page.close();
   });
@@ -406,7 +364,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     await settleAfter(page, () => page.click("button"), { settle: 3_000, onReport: (r) => reports.push(r) });
     expect(await page.getAttribute("#t", "data-state")).toBe("done");
     // Settled: the page's own text left out, and not cut at the 3 s ceiling.
-    expectReport(reports[0], { outcome: "settled" });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
     await page.close();
   });
 
@@ -437,446 +395,8 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
       false,
     );
     expect(await page.locator("#r .added").count()).toBe(added);
-    expectReport(reports[0], { outcome: "settled" });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
     await page.close();
-  });
-
-  /** A process by its pid and start time (`/proc/<pid>/stat`), so a pid used again is not taken for it. */
-  interface Proc {
-    pid: number;
-    parent: number;
-    started: string;
-  }
-  const procOf = (pid: number): Proc | undefined => {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      return { pid, parent: Number(fields[1]), started: fields[19]! };
-    } catch {
-      return undefined;
-    }
-  };
-  const children = (parent: number): Proc[] =>
-    readdirSync("/proc")
-      .filter((d) => /^\d+$/.test(d))
-      .flatMap((d) => procOf(Number(d)) ?? [])
-      .filter((p) => p.parent === parent);
-  /** A process's arguments; one Chrome started from its zygote lists them in one string, apart by spaces. */
-  const argv = (pid: number): string[] => {
-    try {
-      return readFileSync(`/proc/${pid}/cmdline`, "utf8").split(/[\0 ]/);
-    } catch {
-      return [];
-    }
-  };
-  /**
-   * Sends `signal` to `gpu` only if it is still that process, checked right before. Node has no
-   * pidfd: this keeps the window in which the pid could name another process to the time between
-   * the check and the signal, in one synchronous step.
-   */
-  const signalGpu = (gpu: Proc, signal: "SIGSTOP" | "SIGCONT"): void => {
-    const now = procOf(gpu.pid);
-    if (!now || now.started !== gpu.started || now.parent !== gpu.parent) throw new Error("the GPU process went away");
-    process.kill(gpu.pid, signal);
-  };
-
-  it.skipIf(process.platform !== "linux")(
-    "waits for an action's frames when the page draws none for a while, and ends past 300 ms of none",
-    async () => {
-      // A Chrome of this test's own, so the GPU process paused is its: the one child of this
-      // process that appeared as it started, and the process launched as `--type=gpu-process` under
-      // it (Chrome starts it from its zygote, a child of the browser process).
-      const before = new Set(children(process.pid).map((p) => p.pid));
-      const own = await chromium.launch({ channel: "chrome", headless: true, env: chromeEnv(home.env) });
-      let gpu: Proc | undefined;
-      let stopped = false;
-      let resumeTimer: NodeJS.Timeout | undefined;
-      try {
-        const started = children(process.pid).filter((p) => !before.has(p.pid));
-        expect(started, "the Chrome this test started").toHaveLength(1);
-        const page = await own.newPage();
-        const go = forFrames("t.dataset.step = ++i", "t.dataset.state = 'done'", 600);
-        await busySite(page, {
-          "/": `<button id="go" onclick="const t = document.getElementById('t'); ${go}">Go</button><p id="t"></p><button id="idle">Idle</button>
-            <script>window.frames_ = 0; (function f() { frames_++; requestAnimationFrame(f); })();</script>`,
-        });
-        await page.goto("https://app.test/");
-        const gpuOf = () =>
-          children(started[0]!.pid)
-            .flatMap((p) => [p, ...children(p.pid)])
-            .filter((p) => argv(p.pid).includes("--type=gpu-process"));
-        await expect
-          .poll(() => {
-            const found = gpuOf();
-            if (found.length === 1) gpu = found[0];
-            return found.length;
-          })
-          .toBe(1);
-        const stop = () => {
-          signalGpu(gpu!, "SIGSTOP");
-          stopped = true;
-        };
-        const resume = () => {
-          signalGpu(gpu!, "SIGCONT");
-          stopped = false;
-        };
-        const state = () => page.getAttribute("#t", "data-state");
-        // The action draws for 600 ms. Once it is under way, 150 ms with no frame: two 50 ms ticks
-        // pass without one. The pause starts after the click and ends before the action does.
-        const reports: SettleReport[] = [];
-        let resumed: Promise<string | null> | undefined;
-        let atStop: string | null = "unread";
-        await settleAfter(
-          page,
-          async () => {
-            await page.click("#go");
-            atStop = await state();
-            stop();
-            resumed = new Promise((r) => {
-              resumeTimer = setTimeout(r, 150);
-            }).then(() => (resume(), state()));
-            // Read where it is awaited; this only keeps a failure after an early end from going unhandled.
-            resumed.catch(() => {});
-          },
-          { settle: 3_000, onReport: (r) => reports.push(r) },
-        );
-        const atReturn = await state();
-        expect([atStop, await resumed]).toEqual([null, null]);
-        expectReport(reports[0], { outcome: "settled" });
-        expect(atReturn).toBe("done");
-        // A page that draws nothing for long: the wait ends past 300 ms of no frame, not before
-        // and not at its ceiling.
-        const idle: SettleReport[] = [];
-        let framesAtStop = 0;
-        let stoppedAt = 0;
-        await settleAfter(
-          page,
-          async () => {
-            await page.click("#idle");
-            framesAtStop = await page.evaluate(() => (window as unknown as { frames_: number }).frames_);
-            stop();
-            stoppedAt = performance.now();
-          },
-          { settle: 3_000, onReport: (r) => idle.push(r) },
-        );
-        const waited = performance.now() - stoppedAt;
-        // No frame was drawn while the wait ran.
-        expect(await page.evaluate(() => (window as unknown as { frames_: number }).frames_)).toBe(framesAtStop);
-        resume();
-        expectReport(idle[0], { outcome: "settled" });
-        expect(waited).toBeGreaterThanOrEqual(280);
-        expect(waited).toBeLessThan(1_000);
-      } finally {
-        clearTimeout(resumeTimer);
-        try {
-          if (gpu && stopped) signalGpu(gpu, "SIGCONT");
-        } finally {
-          await own.close();
-        }
-      }
-    },
-  );
-
-  it.skipIf(process.platform !== "linux")(
-    "looks again once the click's request is done when the wait hears it after its DOM check began",
-    async () => {
-      const GO = `const o = document.getElementById('o'); let out = true; (function g() { if (out) { o.dataset.n = String(Number(o.dataset.n ?? 0) + 1); requestAnimationFrame(g); } })(); fetch('/api').then(() => { out = false; o.textContent = 'done'; })`;
-      const before = new Set(children(process.pid).map((p) => p.pid));
-      const own = await chromium.launch({ channel: "chrome", headless: true, env: chromeEnv(home.env) });
-      let gpu: Proc | undefined;
-      let stopped = false;
-      const timers: NodeJS.Timeout[] = [];
-      try {
-        const started = children(process.pid).filter((p) => !before.has(p.pid));
-        expect(started, "the Chrome this test started").toHaveLength(1);
-        const page = await own.newPage();
-        // The click shows its progress in every frame while its request is out, and the request's
-        // answer, 300 ms after it starts, ends that and changes the text.
-        await page.route("https://app.test/**", async (route) => {
-          const path = new URL(route.request().url()).pathname;
-          if (path === "/api") {
-            await new Promise((resolve) => setTimeout(resolve, 300));
-            return route.fulfill({ contentType: "application/json", body: "{}" });
-          }
-          await route.fulfill({
-            contentType: "text/html",
-            body: `<button onclick="${GO}">Go</button><p id="o"></p>`,
-          });
-        });
-        await page.goto("https://app.test/");
-        const gpuOf = () =>
-          children(started[0]!.pid)
-            .flatMap((p) => [p, ...children(p.pid)])
-            .filter((p) => argv(p.pid).includes("--type=gpu-process"));
-        await expect
-          .poll(() => {
-            const found = gpuOf();
-            if (found.length === 1) gpu = found[0];
-            return found.length;
-          })
-          .toBe(1);
-        const stop = () => {
-          signalGpu(gpu!, "SIGSTOP");
-          stopped = true;
-        };
-        const resume = () => {
-          signalGpu(gpu!, "SIGCONT");
-          stopped = false;
-        };
-        const at = (ms: number, step: () => void) => timers.push(setTimeout(step, ms));
-        // The wait hears the click's request 60 ms late, as a busy machine can: its DOM check has
-        // begun by then, while the action had no request yet.
-        const late = hearsRequestsLate(page, 60);
-        // No frame is drawn from the click on but between 255 and 275 ms, just before the answer;
-        // the next ones are held back until 900 ms.
-        const reports: SettleReport[] = [];
-        await settleAfter(
-          late,
-          async () => {
-            await page.click("button");
-            stop();
-            at(255, resume);
-            at(275, stop);
-            at(900, resume);
-          },
-          { onReport: (r) => reports.push(r) },
-        );
-        expect(await page.textContent("#o")).toBe("done");
-        expectReport(reports[0], { outcome: "settled", requests: 1 });
-        // Not at the ceiling the request brought (6 s).
-        expect(reports[0]!.ms, JSON.stringify(reports[0])).toBeLessThan(3_000);
-      } finally {
-        for (const t of timers) clearTimeout(t);
-        try {
-          if (gpu && stopped) signalGpu(gpu, "SIGCONT");
-        } finally {
-          await own.close();
-        }
-      }
-    },
-  );
-
-  /**
-   * Runs `fn` on a page of a Chrome of the test's own whose frames come about every `everyMs`: its
-   * GPU process stopped for all but 6 ms of each period, from before `fn` until it returns. A
-   * failure of `fn` says how far apart the GPU process was resumed (not the page's frames) and what
-   * the page's counter `#t` reads; a signal that failed is thrown once the GPU process runs again
-   * and the browser is closed, with `fn`'s failure when both failed.
-   */
-  const withFramesEvery = async (
-    everyMs: number,
-    pages: Record<string, string>,
-    fn: (page: Page) => Promise<void>,
-  ): Promise<void> => {
-    const before = new Set(children(process.pid).map((p) => p.pid));
-    const own = await chromium.launch({ channel: "chrome", headless: true, env: chromeEnv(home.env) });
-    let gpu: Proc | undefined;
-    let stopped = false;
-    let cycling = false;
-    let cycle: Promise<void> | undefined;
-    let cycleError: unknown;
-    let fnError: unknown;
-    /** When the GPU process was let run, each time. */
-    const resumes: number[] = [];
-    try {
-      const started = children(process.pid).filter((p) => !before.has(p.pid));
-      expect(started, "the Chrome this test started").toHaveLength(1);
-      const page = await own.newPage();
-      await busySite(page, pages);
-      await page.goto("https://app.test/");
-      await expect
-        .poll(() => {
-          const found = children(started[0]!.pid)
-            .flatMap((p) => [p, ...children(p.pid)])
-            .filter((p) => argv(p.pid).includes("--type=gpu-process"));
-          if (found.length === 1) gpu = found[0];
-          return found.length;
-        })
-        .toBe(1);
-      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-      cycling = true;
-      cycle = (async () => {
-        while (cycling) {
-          signalGpu(gpu!, "SIGSTOP");
-          stopped = true;
-          await pause(everyMs - 6);
-          signalGpu(gpu!, "SIGCONT");
-          stopped = false;
-          resumes.push(performance.now());
-          await pause(6);
-        }
-      })().catch((error) => {
-        cycleError = error;
-      });
-      // The page draws slowly from before the action, as on a slow machine.
-      await pause(400);
-      try {
-        await fn(page);
-      } catch (error) {
-        const gaps = resumes.slice(1).map((at, i) => Math.round(at - resumes[i]!));
-        const sorted = [...gaps].sort((a, b) => a - b);
-        const counter = await page
-          .evaluate(() => document.getElementById("t")?.textContent ?? "no #t", undefined, undefined, false)
-          .catch((e: unknown) => `unread (${String(e).split("\n")[0]})`);
-        const said = gaps.length
-          ? `${gaps.length + 1} times, ${sorted[0]} to ${sorted.at(-1)} ms apart, median ${sorted[Math.floor(sorted.length / 2)]} ms`
-          : `${resumes.length} times`;
-        fnError = new Error(`${(error as Error).message}\n(the GPU process was resumed ${said}; #t reads ${counter})`, {
-          cause: error,
-        });
-      }
-    } finally {
-      cycling = false;
-      await cycle;
-      try {
-        if (gpu && stopped) signalGpu(gpu, "SIGCONT");
-      } finally {
-        await own.close();
-      }
-    }
-    if (fnError && cycleError)
-      throw new AggregateError([fnError, cycleError], "the test failed, and so did a signal to the GPU process");
-    if (fnError) throw fnError;
-    if (cycleError) throw cycleError;
-  };
-
-  it.skipIf(process.platform !== "linux")(
-    "follows a link to a page that changes in every frame it draws, 150 ms apart, without waiting for the cap",
-    async () => {
-      await withFramesEvery(150, { "/": `<a href="/busy">Go</a>`, "/busy": BUSY }, async (page) => {
-        const reports: SettleReport[] = [];
-        await settleAfter(page, () => page.click("a"), { onReport: (r) => reports.push(r) });
-        expect(page.url()).toBe("https://app.test/busy");
-        // Settled, not cut at the ceiling of 11 s.
-        expectReport(reports[0], { outcome: "settled", navigated: true });
-        expect(reports[0]!.ms, JSON.stringify(reports[0])).toBeLessThan(5_000);
-      });
-    },
-  );
-
-  it.skipIf(process.platform !== "linux")(
-    "ends a click whose request's answer opens a page that changes in every frame it draws, 150 ms apart, without waiting for the cap",
-    async () => {
-      const pages = {
-        "/": `<button onclick="fetch('/api').then((r) => r.json()).then(() => { location.href = '/busy'; })">Go</button>`,
-        "/busy": BUSY,
-      };
-      await withFramesEvery(150, pages, async (page) => {
-        const reports: SettleReport[] = [];
-        await settleAfter(page, () => page.click("button"), { onReport: (r) => reports.push(r) });
-        expect(page.url()).toBe("https://app.test/busy");
-        expectReport(reports[0], { outcome: "settled", navigated: true });
-        expect(reports[0]!.ms, JSON.stringify(reports[0])).toBeLessThan(5_000);
-      });
-    },
-  );
-
-  it("counts a text set twice, 500 ms apart with one frame between, in a new document", async () => {
-    const page = await browser.newPage();
-    await page.setContent(`<p id="t">0</p>`);
-    type Timer = { at: number; fn: () => void };
-    type Clock = { now: number; id: number; timers: Map<number, Timer>; frames: FrameRequestCallback[] };
-    const inMain = <A, R>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R> =>
-      page.evaluate(fn as (arg: unknown) => R | Promise<R>, arg, undefined, false);
-    // A clock the test moves by hand, in the main world, where the check runs here: frames come
-    // only when the test draws one, and the check's 50 ms ticks fall between them.
-    await inMain(() => {
-      const c: Clock = { now: 0, id: 0, timers: new Map(), frames: [] };
-      Object.assign(window, {
-        clock: c,
-        setTimeout: (fn: () => void, ms = 0) => {
-          c.timers.set(++c.id, { at: c.now + ms, fn });
-          return c.id;
-        },
-        clearTimeout: (id: number) => c.timers.delete(id),
-        requestAnimationFrame: (fn: FrameRequestCallback) => {
-          c.frames.push(fn);
-          return ++c.id;
-        },
-      });
-      Object.defineProperty(performance, "now", { value: () => c.now });
-    }, undefined);
-    // The check's tick runs from a message it posts: let it run before the next step.
-    const settle = () =>
-      inMain(
-        () =>
-          new Promise<void>((done) => {
-            const m = new MessageChannel();
-            m.port1.onmessage = () => done();
-            m.port2.postMessage(0);
-          }),
-        undefined,
-      );
-    const write = (text: string) =>
-      inMain((t) => {
-        document.getElementById("t")!.textContent = t;
-      }, text);
-    const frame = async (at: number) => {
-      await inMain((at) => {
-        const c = (window as unknown as { clock: Clock }).clock;
-        c.now = at;
-        for (const f of c.frames.splice(0)) f(at);
-      }, at);
-      await settle();
-    };
-    /** Runs the check's timers due by `to`, one at a time, then sets the clock to `to`. */
-    const until = async (to: number) => {
-      while (
-        await inMain((to) => {
-          const c = (window as unknown as { clock: Clock }).clock;
-          const next = [...c.timers].sort((a, b) => a[1].at - b[1].at)[0];
-          if (!next || next[1].at > to) {
-            c.now = to;
-            return false;
-          }
-          c.timers.delete(next[0]);
-          c.now = next[1].at;
-          next[1].fn();
-          return true;
-        }, to)
-      )
-        await settle();
-    };
-    // The check's result once it has one; an error it throws fails the test at the next look.
-    let ended: { still: boolean | "hidden" } | undefined;
-    let failed: unknown;
-    void inMain(stillFor, { frames: 2, maxMs: 10_000, id: 1, sample: { id: 7, trusted: true } }).then(
-      (still) => {
-        ended = { still };
-      },
-      (error: unknown) => {
-        failed = error;
-      },
-    );
-    const result = () => {
-      if (failed) throw failed;
-      return ended;
-    };
-    try {
-      await settle();
-      // The text changes at 0 ms, a frame with no change comes at 250, the text changes at 500.
-      await write("1");
-      await frame(0);
-      await until(249);
-      await frame(250);
-      await until(499);
-      await write("2");
-      await frame(500);
-      await until(749);
-      // Two changes of one part are no animation: the check still waits, for the change at 750.
-      expect(result(), "the check ended before the text's last change").toBeUndefined();
-      await write("final");
-      await frame(750);
-      expect(result(), "the check ended at the text's last change").toBeUndefined();
-      // Two frames with no change: the check ends, still.
-      await until(999);
-      await frame(1000);
-      await until(1249);
-      await frame(1250);
-      await expect.poll(result, { timeout: 5_000 }).toEqual({ still: true });
-    } finally {
-      await page.close();
-    }
   });
 
   it("waits for a page the action navigates to that changes its text for a while, then stops", async () => {
@@ -889,7 +409,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     await settleAfter(page, () => page.click("a"), { onReport: (r) => reports.push(r) });
     expect(page.url()).toBe("https://app.test/count");
     expect(await page.getAttribute("body", "data-state")).toBe("done");
-    expectReport(reports[0], { outcome: "settled", navigated: true });
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
     await page.close();
   });
 
@@ -907,7 +427,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     // The one after leaves it out, as the page's own.
     const reports: SettleReport[] = [];
     await settleAfter(page, () => page.click("#other"), { settle: 2_000, onReport: (r) => reports.push(r) });
-    expectReport(reports[0], { outcome: "settled" });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
     expect(reports[0]!.ms).toBeLessThan(1_000);
     await page.close();
   });
@@ -945,7 +465,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
       await settleAfter(page, () => page.click("button"), { onReport: (r) => b.push(r) });
       const aWaited = aReturned - ((await clicks(page))[0] ?? Number.NaN);
       if (a[0]?.outcome !== "settled" || !(aWaited >= 900) || b[0]?.outcome !== "unsettled" || b[0].ceilingMs !== 500) {
-        last = `A ended ${Math.round(aWaited)} ms after its click, ${JSON.stringify(a[0])}; B ${JSON.stringify(b[0])}`;
+        last = `A ${a[0]?.outcome} ${Math.round(aWaited)} ms after its click, B ${b[0]?.outcome} at ${b[0]?.ceilingMs} ms`;
         await page.close();
         continue;
       }
@@ -956,7 +476,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
       const cClicked = (await clicks(page))[2] ?? Number.NaN;
       await page.close();
       // B changed the text fresh, so C still counts it as an action's, and waits for its own loop.
-      expectReport(reports[0], { outcome: "settled" });
+      expect(reports[0]).toMatchObject({ outcome: "settled" });
       expect(cReturned - cClicked).toBeGreaterThanOrEqual(800);
       return;
     }
@@ -979,7 +499,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     await settleAfter(page, () => inPage(() => (window as unknown as { go(ms: number): void }).go(1_500)), {
       onReport: (r) => first.push(r),
     });
-    expectReport(first[0], { outcome: "unsettled", cause: "dom" });
+    expect(first[0]).toMatchObject({ outcome: "unsettled", cause: "dom" });
     // B changes the same text: A changed it, so B still counts it as an action's, and waits.
     const reports: SettleReport[] = [];
     await settleAfter(page, () => page.click("button"), { quietCapMs: 3_000, onReport: (r) => reports.push(r) });
@@ -987,7 +507,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     const clickedAt = await inPage(
       () => performance.timeOrigin + (window as unknown as { startedAt: number }).startedAt,
     );
-    expectReport(reports[0], { outcome: "settled" });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
     expect(returnedAt - clickedAt).toBeGreaterThanOrEqual(800);
     await page.close();
   });
@@ -1001,7 +521,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     const reports: SettleReport[] = [];
     await settleAfter(page, () => page.click("a"), { onReport: (r) => reports.push(r) });
     expect(page.url()).toBe("https://app.test/half");
-    expectReport(reports[0], { outcome: "settled", navigated: true });
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
     expect(reports[0]!.ms).toBeLessThan(5_000);
     await page.close();
   });
@@ -1016,7 +536,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     const reports: SettleReport[] = [];
     await settleAfter(page, () => page.click("a"), { settle: 4_000, onReport: (r) => reports.push(r) });
     expect(page.url()).toBe("https://app.test/hydrating");
-    expectReport(reports[0], { outcome: "settled", navigated: true });
+    expect(reports[0]).toMatchObject({ outcome: "settled", navigated: true });
     await page.close();
   });
 
@@ -1078,7 +598,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     // and the wait together, measured against a 500 ms limit). Playwright's own wait sleeps
     // 500 ms after the action at least, so 450 leaves a margin on both sides: a wait that long
     // fails, and the adaptive one takes about 115 ms on a laptop (two frames, a few round trips).
-    expectReport(reports[0], { outcome: "settled" });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
     expect(reports[0]!.ms).toBeLessThan(450);
     await page.close();
   });
@@ -1168,7 +688,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     });
     expect(await page.textContent("#n")).toBe("4 open orders.");
     expect(reports).toHaveLength(1);
-    expectReport(reports[0], { outcome: "settled", requests: 1, ignored: 1, pending: 0, navigated: false });
+    expect(reports[0]).toMatchObject({ outcome: "settled", requests: 1, ignored: 1, pending: 0, navigated: false });
     // The wait outlasted the request: `/orders` was answered before the report came. (Its `ms`
     // runs from when the click returned, which a slow runner makes late.)
     expect(answeredAt).toBeLessThan(reportedAt);
@@ -1178,7 +698,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     await page.reload();
     const held: SettleReport[] = [];
     await settleAfter(page, () => page.click("button"), { requestCapMs: 800, onReport: (r) => held.push(r) });
-    expectReport(held[0], { outcome: "unsettled", cause: "requests", requests: 2, ignored: 0, pending: 1 });
+    expect(held[0]).toMatchObject({ outcome: "unsettled", cause: "requests", requests: 2, ignored: 0, pending: 1 });
     expect(held[0]!.ceilingMs).toBe(500 + 800 + 500);
     expect(held[0]!.ms).toBeGreaterThanOrEqual(1_700);
     await page.close();
@@ -1195,7 +715,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     );
     const cut: SettleReport[] = [];
     await settleAfter(page, () => page.click("button"), { onReport: (r) => cut.push(r) });
-    expectReport(cut[0], { outcome: "unsettled", cause: "dom", requests: 0, ceilingMs: 500 });
+    expect(cut[0]).toMatchObject({ outcome: "unsettled", cause: "dom", requests: 0, ceilingMs: 500 });
 
     const waited: SettleReport[] = [];
     await settleAfter(page, () => page.click("button"), { quietCapMs: 3_000, onReport: (r) => waited.push(r) });
@@ -1207,7 +727,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
       () => performance.timeOrigin + Number(document.querySelector("button")!.dataset.clickedAt),
     );
     const sinceClick = returnedAt - clickedAt;
-    expectReport(waited[0], { outcome: "settled", requests: 0, ceilingMs: 3_000 });
+    expect(waited[0]).toMatchObject({ outcome: "settled", requests: 0, ceilingMs: 3_000 });
     expect(sinceClick).toBeGreaterThanOrEqual(900);
     expect(waited[0]!.ms).toBeLessThan(2_500);
     await page.close();
@@ -1231,7 +751,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
       undefined,
       false,
     );
-    expectReport(reports[0], { outcome: "settled" });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
     expect(returnedAt - clickedAt).toBeGreaterThanOrEqual(900);
     await page.close();
   });
@@ -1265,7 +785,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     );
     expect(live).toBe(0);
     expect(await page.textContent("button")).toBe("Done");
-    expectReport(reports[0], { outcome: "settled" });
+    expect(reports[0]).toMatchObject({ outcome: "settled" });
     expect(reports[0]!.ms).toBeLessThan(450);
     await page.close();
   });
@@ -1305,7 +825,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
         closes.every((n) => n === 1),
         `${kind}: ${closes}`,
       ).toBe(true);
-      expectReport(reports[0], { outcome: "settled" }, kind);
+      expect(reports[0], kind).toMatchObject({ outcome: "settled" });
       await page.close();
     }
   });
@@ -1341,7 +861,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     const opened = await popup;
     expect(opened.url()).toBe("https://app.test/quote");
     expect(await opened.title()).toBe("Quote");
-    expectReport(reports[0], { outcome: "settled", requests: 0, popups: 1, navigated: false });
+    expect(reports[0]).toMatchObject({ outcome: "settled", requests: 0, popups: 1, navigated: false });
     expect(answeredAt).toBeLessThan(reportedAt);
     expect(reports[0]!.ceilingMs).toBe(500 + 10_000 + 500);
 
@@ -1436,7 +956,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
         },
       );
       // `/slow` answers 1.5 s after it is asked for, long after `settle`: sent before the report came.
-      expectReport(waited[0], { outcome: "settled", popups: 1 });
+      expect(waited[0]).toMatchObject({ outcome: "settled", popups: 1 });
       expect(site.answeredAt("/slow")).toBeLessThan(reportedAt);
       await context.close();
       await site.close();
@@ -1464,7 +984,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
         },
       });
       expect(await (await popup).title(), label).toBe("Quote");
-      expectReport(reports[0], { outcome: "settled", popups: 1 }, label);
+      expect(reports[0], label).toMatchObject({ outcome: "settled", popups: 1 });
       // `/quote`, at the end of the redirects, was answered for this click before the report came.
       const answeredAt = site.answeredAt("/quote");
       expect(answeredAt, label).toBeGreaterThan(before);
@@ -1534,7 +1054,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     );
     await tab.waitForCompletion(() => page.click("#alerting"));
     expect(shown).toBe(true);
-    expectReport(reports[0], { outcome: "stopped", popups: 1 });
+    expect(reports[0]).toMatchObject({ outcome: "stopped", popups: 1 });
     expect(reports[0]!.ms).toBeLessThan(2_000);
     await context.close();
     await site.close();
@@ -1556,7 +1076,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
       // The first wait on this page: setting up its events must not hold the action that closes it.
       const reports: SettleReport[] = [];
       await settleAfter(page, () => dialog.accept(), { onReport: (r) => reports.push(r) });
-      expectReport(reports[0], { outcome: "settled" }, label);
+      expect(reports[0], label).toMatchObject({ outcome: "settled" });
       expect(reports[0]!.ms, label).toBeLessThan(1_000);
       await context.close();
     }
@@ -1568,7 +1088,7 @@ describe.skipIf(reason)(`turno-browser/page on a real Chrome${reason ? ` (skippe
     await page.setContent(ENDLESS);
     const reports: SettleReport[] = [];
     await settleAfter(page, async () => {}, { signal: AbortSignal.timeout(150), onReport: (r) => reports.push(r) });
-    expectReport(reports[0], { outcome: "stopped" });
+    expect(reports[0]?.outcome).toBe("stopped");
     await page.close();
   });
 });

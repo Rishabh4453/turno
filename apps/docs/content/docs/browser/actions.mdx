@@ -265,19 +265,7 @@ agent has not selected, the result says only `The page closed its own tab after 
 After an action, turno waits only until the page is done with it: the requests the action
 started have finished (or none started within 100 ms), a navigation of the page has reached
 `DOMContentLoaded`, and nothing on the page changed for two animation frames (each the next frame
-or 50 ms, whichever comes first, as a page behind its popup draws few). A 50 ms tick with no frame
-since the tick before counts only once the page has drawn no frame for 300 ms: a page that changes in
-its animation frames changes nothing while they are held back (a busy machine can hold them a few
-hundred milliseconds), and without this the wait would end before the change. Past 300 ms with no
-frame, the wait ends as it did before, so the protection ends a little past 300 ms: frames held
-back longer than that (between 320 and 360 ms, measured) can still end the wait early. A page that
-draws about a frame a second, as one behind its popup can, waits about 350 ms after the action
-where it would otherwise wait 100 ms. One that draws a frame now and then, under 300 ms apart,
-waits through each of those stretches, and an iframe of the page that changes on each of them keeps
-the wait going up to its limit. Measured with frames 150 and 250 ms apart, a page with an iframe
-that animates for good, or a click with a request that starts an animation that never stops, waits
-6 s after the click and 11 s after a navigation, as it does at normal speed, where 0.21.0 ended in
-0.2 to 0.35 s. A popup the action
+or 50 ms, whichever comes first, as a page behind its popup draws few). A popup the action
 opens is part of it: the wait goes on, through the popup's redirects, until the popup has reached
 `DOMContentLoaded` and its page is still, up to the limit below, so the result lists the new tab.
 A dialog the popup shows ends the wait, as one on the page does. It holds the tab's scripts too, so
@@ -303,18 +291,12 @@ fixed 500 ms. The most it can take is the longest Playwright's wait can ever be,
 Playwright would have waited on that page: `settle` (500 ms by default) when the action started
 no request; with requests, `settle`, up to 5 s for them and `settle` again; after a navigation,
 or once the action opened a popup, `settle`, up to 10 s and `settle` again (after a navigation
-one `settle` longer than Playwright, which returns once the page reaches `load`). When the wait
-hears a request only after it began to watch the page, as on a busy machine, and the page is still
-changing at `settle`, it looks again once the action's requests are done: the page then has
-`settle` to be still, within the limit with requests.
+one `settle` longer than Playwright, which returns once the page reaches `load`).
 
 What the page changes on its own does not count: a part of a node (its text and children, or one
 attribute) that the page kept changing before the action's first click, key, wheel or fill, such
 as a clock, a ticker or a carousel; and on a page the action navigated to or opened, a part once
-it has changed in every frame the page draws, or every other one, for 500 ms and at least five
-times. A 50 ms tick with neither a frame nor a change does not count toward that run, so frames 150
-or 250 ms apart do not end it; a tick with no frame that changes another part does count, and two
-of them between the part's changes start its run again. Nodes the action adds to a node's
+it has changed in every frame, or every other one, for 500 ms. Nodes the action adds to a node's
 children always count, and so does a change the action makes to another part of a node that was
 already changing. An action that only replaces children of a node the page was already changing,
 one removed for each one added, as a list that rotates its items does, looks like the page's own
