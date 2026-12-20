@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BROWSER_API } from "../src/cli/commands/browser.js";
@@ -212,6 +213,15 @@ describe("upgrade --finish and turno-browser", () => {
     },
   );
 
+  it("says nothing when the installed version is the pin itself, a prerelease included", async () => {
+    // Before, an equal prerelease got "may be older than 1.0.0-rc.2, which this turno was published with".
+    for (const version of ["1.0.0-rc.2", "0.30.0"]) {
+      const self = turno(NPM, version);
+      browser(NPM, version);
+      expect(await finish({ self, install: { method: "npm", root: self } })).toEqual({ out: [], ran: [], ok: true });
+    }
+  });
+
   it("upgrade --finish does the rest when the update fails, then exits 1", async () => {
     const self = turno();
     browser(NPM, "0.19.0");
@@ -250,5 +260,222 @@ describe("upgrade --finish and turno-browser", () => {
     } finally {
       registry.close();
     }
+  });
+});
+
+describe("upgrade when turno is the newest and turno-browser is not", () => {
+  /** A registry where turno-cli's tags answer this turno's version, and turno-browser's `tags`. */
+  async function withRegistry(
+    tags: Record<string, string>,
+    body: (env: NodeJS.ProcessEnv, asked: string[]) => Promise<void>,
+  ): Promise<void> {
+    const asked: string[] = [];
+    const registry = createServer((req, res) => {
+      asked.push(req.url ?? "");
+      const [, name, tag] = (req.url ?? "").split("/");
+      const version = name === "turno-cli" ? packageInfo().version : tags[tag ?? ""];
+      if (!version) res.statusCode = 404;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(version ? { version } : { error: "not found" }));
+    });
+    await new Promise<void>((r) => registry.listen(0, "127.0.0.1", r));
+    try {
+      const port = (registry.address() as AddressInfo).port;
+      await body({ ...sb.env, TURNO_REGISTRY: `http://127.0.0.1:${port}` }, asked);
+    } finally {
+      registry.close();
+    }
+  }
+
+  async function upgrade(
+    env: NodeJS.ProcessEnv,
+    args: string[],
+    self: string,
+    method: "npm" | "pnpm" = "npm",
+    status = 0,
+  ) {
+    const ran: string[][] = [];
+    const io = fakeIo(env);
+    const code = await runUpgrade(args, io, {
+      install: { method, root: self },
+      browser: {
+        self,
+        globalFolder: npmOnly,
+        run: (step) => {
+          ran.push(step);
+          return status;
+        },
+      },
+    });
+    return { code, ran, lines: io.lines, errors: io.errors };
+  }
+
+  const newest = `turno ${packageInfo().version} is already the newest on latest`;
+  const LOOKUP_FAILED = "turno-browser: could not ask the registry for its newest version (registry answered HTTP 404)";
+
+  it("updates an older turno-browser to the newest on the channel, with turno's tool", async () => {
+    const self = turno();
+    browser(NPM, "0.21.0");
+    await withRegistry({ latest: "0.21.1" }, async (env) => {
+      const r = await upgrade(env, [], self);
+      expect(r.code).toBe(0);
+      expect(r.ran).toEqual([["npm", "install", "--global", "turno-browser@0.21.1"]]);
+      expect(r.lines[0]).toBe(newest);
+      expect(r.lines[1]).toMatch(
+        /^turno-browser 0\.21\.0 in .* is older than 0\.21\.1, the newest on latest; updating it$/,
+      );
+      expect(r.lines).toContain("$ npm install --global turno-browser@0.21.1");
+    });
+  });
+
+  it("--dry-run says what it would run, and runs nothing", async () => {
+    const self = turno();
+    browser(NPM, "0.21.0");
+    await withRegistry({ latest: "0.21.1" }, async (env) => {
+      const r = await upgrade(env, ["--dry-run"], self);
+      expect([r.code, r.ran]).toEqual([0, []]);
+      expect(r.lines).toEqual([
+        newest,
+        expect.stringMatching(
+          /, the newest on latest; turno upgrade updates it: npm install --global turno-browser@0\.21\.1$/,
+        ),
+      ]);
+    });
+  });
+
+  it("asks the channel it is given", async () => {
+    const self = turno();
+    browser(NPM, "0.21.0");
+    await withRegistry({ latest: "0.21.0", next: "0.22.0" }, async (env, asked) => {
+      const r = await upgrade(env, ["--channel", "next"], self);
+      expect(r.ran).toEqual([["npm", "install", "--global", "turno-browser@0.22.0"]]);
+      expect(asked).toEqual(["/turno-cli/next", "/turno-browser/next"]);
+    });
+  });
+
+  it("keeps the refusals: another tool's copy gets the command printed", async () => {
+    const self = turno("pnpm-home/global/v11/aaa-0/node_modules");
+    browser(NPM, "0.21.0");
+    await withRegistry({ latest: "0.21.1" }, async (env) => {
+      const r = await upgrade(env, [], self, "pnpm");
+      expect([r.code, r.ran]).toEqual([0, []]);
+      expect(r.lines.at(-1)).toMatch(/; update it: npm install --global turno-browser@0\.21\.1$/);
+    });
+  });
+
+  it("exits 1 when the update fails", async () => {
+    const self = turno();
+    browser(NPM, "0.21.0");
+    await withRegistry({ latest: "0.21.1" }, async (env) => {
+      const r = await upgrade(env, [], self, "npm", 1);
+      expect(r.code).toBe(1);
+      expect(r.errors).toContain(
+        "turno: npm failed (exit 1); update turno-browser by hand: npm install --global turno-browser@0.21.1",
+      );
+    });
+  });
+
+  it("does only what it did before when turno-browser is the newest, newer or missing, and says so when the registry does not know it", async () => {
+    const self = turno();
+    await withRegistry({ latest: "0.21.1" }, async (env, asked) => {
+      // Not installed: the registry is not asked about it.
+      expect(await upgrade(env, [], self)).toEqual({ code: 0, ran: [], lines: [newest], errors: [] });
+      expect(asked).toEqual(["/turno-cli/latest"]);
+      for (const version of ["0.21.1", "0.22.0"]) {
+        browser(NPM, version);
+        expect(await upgrade(env, [], self)).toEqual({ code: 0, ran: [], lines: [newest], errors: [] });
+      }
+    });
+    browser(NPM, "0.21.0");
+    await withRegistry({}, async (env) => {
+      expect(await upgrade(env, [], self)).toEqual({ code: 0, ran: [], lines: [newest], errors: [LOOKUP_FAILED] });
+    });
+  });
+
+  it("--to keeps naming turno's version and leaves turno-browser alone", async () => {
+    const self = turno();
+    browser(NPM, "0.21.0");
+    await withRegistry({ latest: "0.21.1" }, async (env, asked) => {
+      const r = await upgrade(env, ["--dry-run", "--to", "1.2.3"], self);
+      expect([r.code, r.ran, r.lines, asked]).toEqual([0, [], ["$ npm install --global turno-cli@1.2.3"], []]);
+    });
+  });
+
+  it("compares prereleases on --channel next by semver precedence, and never offers a lower one", async () => {
+    const self = turno();
+    browser(NPM, "0.22.0-rc-1");
+    await withRegistry({ next: "0.22.0-rc-2" }, async (env) => {
+      const v = packageInfo().version;
+      let r = await upgrade(env, ["--check", "--channel", "next"], self);
+      expect(r.lines).toEqual([
+        `turno ${v} is the newest on next; turno-browser 0.22.0-rc-2 is available (you have 0.22.0-rc-1): turno upgrade --channel next`,
+      ]);
+      r = await upgrade(env, ["--check", "--channel", "next", "--json"], self);
+      expect(JSON.parse(r.lines.join("\n")).browser).toEqual({
+        current: "0.22.0-rc-1",
+        latest: "0.22.0-rc-2",
+        updateAvailable: true,
+      });
+      // A prerelease is never installed: the command is printed, as by --finish.
+      r = await upgrade(env, ["--dry-run", "--channel", "next"], self);
+      expect([r.code, r.ran]).toEqual([0, []]);
+      expect(r.lines).toEqual([
+        `turno ${v} is already the newest on next`,
+        expect.stringMatching(
+          /may be older than 0\.22\.0-rc-2, the newest on next \(a prerelease is not compared\); update it: npm install --global turno-browser@0\.22\.0-rc-2$/,
+        ),
+      ]);
+      browser(NPM, "0.22.0-rc-3");
+      r = await upgrade(env, ["--check", "--channel", "next", "--json"], self);
+      expect(JSON.parse(r.lines.join("\n")).browser).toMatchObject({ updateAvailable: false });
+      expect((await upgrade(env, ["--channel", "next"], self)).lines).toEqual([
+        `turno ${v} is already the newest on next`,
+      ]);
+    });
+  });
+
+  it("--check says so in one line, and --json has browser null, when only the turno-browser lookup fails", async () => {
+    const self = turno();
+    browser(NPM, "0.21.0");
+    await withRegistry({}, async (env) => {
+      let r = await upgrade(env, ["--check"], self);
+      expect([r.code, r.lines, r.errors]).toEqual([
+        0,
+        [`turno ${packageInfo().version} is the newest on latest`],
+        [LOOKUP_FAILED],
+      ]);
+      r = await upgrade(env, ["--check", "--json"], self);
+      expect([r.code, r.errors]).toEqual([0, [LOOKUP_FAILED]]);
+      expect(JSON.parse(r.lines.join("\n"))).toMatchObject({ updateAvailable: false, error: null, browser: null });
+    });
+    // Not installed: nothing is asked and nothing is said.
+    await rm(join(sb.home, NPM, "turno-browser"), { recursive: true });
+    await withRegistry({}, async (env) => {
+      expect((await upgrade(env, ["--check"], self)).errors).toEqual([]);
+    });
+  });
+
+  it("--check names the turno-browser update, and --json adds it in a field of its own", async () => {
+    const self = turno();
+    browser(NPM, "0.21.0");
+    await withRegistry({ latest: "0.21.1" }, async (env) => {
+      let r = await upgrade(env, ["--check"], self);
+      expect([r.code, r.ran]).toEqual([0, []]);
+      expect(r.lines).toEqual([
+        `turno ${packageInfo().version} is the newest on latest; turno-browser 0.21.1 is available (you have 0.21.0): turno upgrade`,
+      ]);
+      r = await upgrade(env, ["--check", "--json"], self);
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.lines.join("\n"))).toMatchObject({
+        current: packageInfo().version,
+        latest: packageInfo().version,
+        updateAvailable: false,
+        error: null,
+        browser: { current: "0.21.0", latest: "0.21.1", updateAvailable: true },
+      });
+      browser(NPM, "0.21.1");
+      r = await upgrade(env, ["--check"], self);
+      expect(r.lines).toEqual([`turno ${packageInfo().version} is the newest on latest`]);
+    });
   });
 });
