@@ -16,14 +16,14 @@ import { PostTable } from "./scroll-edges";
 const MdxImage = getMDXComponents().img as ComponentType<ComponentProps<"img">>;
 
 /**
- * A plain Markdown image in a post: a figure in a hairline frame, numbered by the CSS (FIG. 1,
+ * A plain Markdown image in a post: a figure in the figure frame, numbered by the CSS (FIG. 1,
  * FIG. 2, ...), with its alt text as the caption. The caption is for the eye; a screen reader
  * already has the alt text. The `b-caption` look is shared with the figure components.
  */
 export function PostImage(props: ComponentProps<"img">) {
   return (
-    <figure className="b-figure">
-      <div className="b-figure-frame">
+    <figure className="b-figure b-fig">
+      <div className="b-figure-body">
         <MdxImage {...props} sizes="(min-width: 900px) 680px, 100vw" />
       </div>
       {props.alt ? (
@@ -58,10 +58,11 @@ export function blogMDXComponents(page: SourcePage, lang: string) {
     img: PostImage,
     p: Paragraph,
     // Figures and data of a post (docs/BLOG.md).
+    // Their own words (labels, units, buttons) follow the page's language.
     Figure,
-    Compare,
-    Bench,
-    Aside,
+    Compare: (props: ComponentProps<typeof Compare>) => <Compare {...props} lang={lang} />,
+    Bench: (props: ComponentProps<typeof Bench>) => <Bench {...props} lang={lang} />,
+    Aside: (props: ComponentProps<typeof Aside>) => <Aside {...props} lang={lang} />,
     // The list links the posts of the reader's language.
     PostList: (props: ComponentProps<typeof PostList>) => <PostList {...props} lang={lang} />,
   });

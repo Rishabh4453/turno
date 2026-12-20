@@ -47,8 +47,8 @@ changes:
   UTC, or the build fails) and a `note` of one sentence. The last one is the day the post
   counts as updated (in the feed, the structured data, `llms.txt` and the line under the title).
   A typo fix is not a change. There is no `updated` field.
-- `tags`: required, at least one of `performance`, `debugging`, `benchmarks`, `research`. The
-  list lives in `TAGS` in `apps/docs/lib/blog-frontmatter.ts`; a new tag is one line there.
+- `tags`: required, at least one of `performance`, `debugging`, `benchmarks`, `research`, `design`.
+  The list lives in `TAGS` in `apps/docs/lib/blog-frontmatter.ts`; a new tag is one line there.
 - `product`: optional, `cli` or `browser`. Leave it out when the post is about both tools or
   neither.
 - `releases`: optional, the releases the post is about, as git tags (`turno-browser@0.12.1`).
@@ -58,7 +58,8 @@ changes:
 - `environment`: optional, only with `measured`. The machine, system and browser the numbers
   were taken on, in at most 120 characters.
 - `stat`: optional, the post's headline number, shown large in the list of posts and on the
-  social card instead of a picture. `value` is a string of at most 8 characters (`2x`, `14.5k`,
+  social card (`apps/docs/components/og/card.tsx`, in the palette of the post's first tag)
+  instead of a picture. `value` is a string of at most 8 characters (`2x`, `14.5k`,
   `-82%`); `label` says what it counts in at most 60 characters.
 
 There is no `author` field: every post is by William Monroy (`AUTHOR` in the same file), and
@@ -90,10 +91,10 @@ The text is Markdown; these parts of it have their own look on the blog:
 - A blockquote is a pull quote: one or two sentences from the post itself.
 - A block can be wider than the text: `<div data-width="wide">` or `<div data-width="full">`.
   What each does depends on the width of the window:
-  - 1240px and wider: `wide` reaches into the right margin; `full` spans the rail, the text and
-    the margin.
+  - 1240px and wider: `wide` reaches into the margin on the right of the text; `full` spans the
+    text, the margin and the rail.
   - 900px to 1239px, where there is no margin: `wide` is the width of the text; `full` spans the
-    rail and the text, and ends where the text ends.
+    text and the rail on its right.
   - Under 900px, where the rail becomes a bar under the header: both are the width of the text.
 
 ## Figures and data
@@ -136,7 +137,8 @@ caption: `<Figure caption="Where a request goes."><div>...</div></Figure>`.
 Two screenshots of the same thing, before and after a change, split by a divider the reader
 drags (or moves with the arrow keys). Before, Split and After show either one whole, and either
 opens at full size. Both images have the same size. `alt` says what both show; `beforeLabel` and
-`afterLabel` default to Before and After; `start` is where the divider begins, in percent.
+`afterLabel` default to Before and After (Antes and Después under `/es`); `start` is where the
+divider begins, in percent.
 
 ```mdx
 <Compare
@@ -154,8 +156,8 @@ opens at full size. Both images have the same size. `alt` says what both show; `
 ### Bench
 
 Measured results as bars on an axis, with the exact values, how and when they were taken, and a
-table of the same numbers ("View data"). `better` is `lower` or `higher` (or `none` when the rows are parts of one thing and not rivals); the best row is blue
-and a row with `tone: "base"` is the baseline the others are compared with ("2.2x less"). With
+table of the same numbers ("View data"). `better` is `lower` or `higher` (or `none` when the rows are parts of one thing and not rivals); the best row is drawn
+in the accent of the post's palette and a row with `tone: "base"` is the baseline the others are compared with ("2.2x less"). With
 exactly two rows the one that is not the best is the baseline. `scale="log"` is for values that
 span decades; a row's `min` and `max` draw the spread of its runs, and a row with `min` and `max` but no `value` is a range, drawn from one to the other with no point. With `unit` `ms` or `s` and no
 value over 10 seconds, "Replay in real time" grows each bar for exactly the time it measured.
@@ -184,7 +186,8 @@ when it was taken. `env`, `runs` and `reproduce` (an `https://` URL or a site pa
 
 A note on the paragraph above it. On a wide screen it sits in the right margin, level with that
 paragraph, and a wide or full figure after it starts below it; on a narrower screen it is a small
-box right after the paragraph. `label` is the word on top, Note by default.
+box right after the paragraph. `label` is the word on top, Note by default (Nota under
+`/es`).
 
 ```mdx
 The metrics are read on every draw, not once.

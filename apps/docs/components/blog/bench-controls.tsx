@@ -21,6 +21,7 @@ export function BenchControls({
   decimals,
   unit,
   scale,
+  labels,
 }: {
   replay: boolean;
   /** The number each bar ends at: a row's value, or the end of its range. */
@@ -30,6 +31,8 @@ export function BenchControls({
   decimals: number[];
   unit: string;
   scale: BenchScale;
+  /** The words of the buttons in the page's language (components/blog/text.ts). */
+  labels: { replay: string; stop: string; viewData: string; viewChart: string };
 }) {
   const self = useRef<HTMLSpanElement>(null);
   const frame = useRef(0);
@@ -160,25 +163,25 @@ export function BenchControls({
   return (
     <span ref={self} className="b-bench-controls">
       {replay ? (
-        <button type="button" className="b-bench-action" data-running={running || undefined} disabled={data} onClick={running ? stop : start}>
+        <button type="button" className="tb-fb b-fig-btn" data-running={running || undefined} disabled={data} onClick={running ? stop : start}>
           <Swap
             on={running ? 1 : 0}
             labels={[
               <>
                 <span className="b-bench-play" aria-hidden />
-                Replay in real time
+                {labels.replay}
               </>,
               <>
                 <span className="b-bench-stop" aria-hidden />
-                Stop
+                {labels.stop}
                 <span className="b-bench-clock">{clock}</span>
               </>,
             ]}
           />
         </button>
       ) : null}
-      <button type="button" className="b-bench-action" onClick={toggleData}>
-        <Swap on={data ? 1 : 0} labels={["View data", "View chart"]} />
+      <button type="button" className="tb-fb b-fig-btn" onClick={toggleData}>
+        <Swap on={data ? 1 : 0} labels={[labels.viewData, labels.viewChart]} />
       </button>
     </span>
   );

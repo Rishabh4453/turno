@@ -12,6 +12,10 @@ const root = new URL("..", import.meta.url).pathname;
 const FILE = join(root, "THIRD_PARTY_NOTICES.md");
 const OWN = new Set(["turno", "turno-cli", "turno-browser", "turno-fonts"]);
 
+/** Other products' marks on the website: name, file, owner. Keep in step with REUSE.toml. */
+const HEADER = "apps/docs/components/site/github-mark.ts";
+const MARKS = [["GitHub", HEADER, "GitHub, Inc."]];
+
 const out = execFileSync("pnpm", ["licenses", "list", "--prod", "--json"], { cwd: root, encoding: "utf8" });
 const byLicense = JSON.parse(out.slice(out.indexOf("{")));
 const deps = [];
@@ -35,11 +39,30 @@ const lines = [
   "The fonts in `packages/fonts` are bundled; their licenses and attributions are in",
   "`packages/fonts/LICENSE.txt`.",
   "",
+  "The website's social cards draw with Instrument Serif (`apps/docs/app/og/_fonts`), copyright",
+  "2022 The Instrument Serif Project Authors, under the SIL Open Font License 1.1 (`OFL.txt` beside",
+  "the font).",
+  "",
   "The turno-input helper (`native/turno-input`) is released as binaries, with its own",
   "`THIRD_PARTY_LICENSES.txt`: the license texts of the Rust standard library and of every crate",
   "linked into those binaries, written by `node scripts/crate-licenses.mjs` when the release is",
   "built. Once a release is pinned in `packages/browser/turno-input.json`, turno-browser packs that",
   "file next to the binaries, as `turno-input/THIRD_PARTY_LICENSES.txt`.",
+  "",
+  "## Marks of other products",
+  "",
+  "The site header draws the GitHub mark on its link to the repository, from the path data in",
+  "`apps/docs/components/site/github-mark.ts` (the `mark-github-16` icon of primer/octicons,",
+  "unmodified). It is a trademark of GitHub, Inc., shown only to link to the repository, and is not",
+  "covered by this project's license (`LicenseRef-Trademarks` in `REUSE.toml`, text in",
+  "`LICENSES/LicenseRef-Trademarks.txt`). Everywhere else the website names other products in words,",
+  "beside tiles of its own with their letters, and shows none of their logos or marks.",
+  "",
+  "| Mark | Where | Owner |",
+  "|---|---|---|",
+  ...MARKS.map(([mark, where, owner]) => `| ${mark} | \`${where}\` | ${owner} |`),
+  "",
+  "## npm dependencies",
   "",
   "| Package | Version | License | Homepage |",
   "|---|---|---|---|",
