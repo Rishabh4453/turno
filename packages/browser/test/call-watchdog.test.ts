@@ -79,6 +79,8 @@ async function open(client: Client, url: string): Promise<void> {
 
 /** When the site last answered `/quote`, in this process's clock. */
 let quoteAnsweredAt = 0;
+/** How many requests `/hang` got. */
+let hangs = 0;
 
 async function site(): Promise<{ url: string; close(): Promise<void> }> {
   const server: Server = createServer((req, res) => {
@@ -152,6 +154,12 @@ async function site(): Promise<{ url: string; close(): Promise<void> }> {
     }
     if (req.url === "/hang") {
       // Never answers; the server closes the connection when the test ends.
+      hangs++;
+      return;
+    }
+    if (req.url === "/fetch-hang") {
+      // Its button starts a request that is never answered: the wait after the click waits on it.
+      res.end(`<title>fetch</title><button id="send" onclick="fetch('/hang')">Send</button>`);
       return;
     }
     if (req.url === "/slow") {
@@ -244,6 +252,22 @@ describe.skipIf(reason !== undefined)(
       const next = await timed(client, "browser_tabs", { action: "list" });
       expect(next.isError, next.text).toBe(false);
       expect(next.ms).toBeLessThan(10_000);
+    }, 120_000);
+
+    it("names the phase a call was in when no part of it is named: the wait after a click", async () => {
+      const web = await site();
+      onTestFinished(() => web.close());
+      const client = await start({ TURNO_BROWSER_CALL_TIMEOUT: "2s" });
+      await open(client, `${web.url}/fetch-hang`);
+      hangs = 0;
+      const stuck = await timed(client, "browser_click", { target: "#send" });
+      expect([stuck.isError, stuck.ms < 15_000], stuck.text).toEqual([true, true]);
+      // What held the wait: the click's request, sent and never answered.
+      expect(hangs).toBe(1);
+      expect(stuck.text).toContain("browser_click did not finish within 2 s");
+      expect(stuck.text).toContain(
+        "Still pending: browser_click itself (in the wait after the action for the page to be done with it).",
+      );
     }, 120_000);
 
     it("returns a call whose page opens a dialog, with the dialog, and the next calls answer it", async () => {
