@@ -1,6 +1,6 @@
 import { type ProbeFrame, unlessSilent } from "./frame-answer.js";
 import type { ElementHandle, Frame, Page } from "patchright-core";
-import type { TargetReads } from "./target-read.js";
+import { type Deadline, TargetReads, cutByNavigation, firstLine, notAnswered, within } from "./target-read.js";
 
 /**
  * Sensitive fields: the one classifier for the inputs whose value the model must never read
@@ -231,11 +231,77 @@ export function maskSnapshots(page: Page, onFields: (fields: PageField[]) => voi
   };
 }
 
-/** Keys that put a character into the focused field (`a`, `Shift+A`), not `Enter` or `Tab`. */
-export function typesCharacter(key: unknown): boolean {
-  if (typeof key !== "string") return false;
-  const last = key.split("+").pop() ?? "";
-  return last.length === 1 && !/^(Control|Meta|Alt)\+/i.test(key);
+/**
+ * The modifier each key name the engine holds as one stands for (`Keyboard.down` holds a key whose
+ * resolved key is a modifier): a side's name is its modifier, and `ControlOrMeta` is one of two.
+ */
+const MODIFIERS: ReadonlyMap<string, string> = new Map([
+  ...["Alt", "Control", "Meta", "Shift"].flatMap((m) => [
+    [m, m] as const,
+    [`${m}Left`, m] as const,
+    [`${m}Right`, m] as const,
+  ]),
+  ["ControlOrMeta", "Control"],
+]);
+
+/**
+ * Keys of the engine's layout (US only) that write no text, whatever is held: any other key name is
+ * taken to write, so its press waits for a read of the field (a read too many costs a few
+ * milliseconds; one too few lets a character through). Enter writes no text into a field the
+ * check reads, and Backspace and Delete erase. `AltGraph` is an ordinary key of that layout.
+ */
+const NO_TEXT =
+  /^(Escape|Tab|Enter|NumpadEnter|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Backspace|Delete|Insert|Clear|F([1-9]|1[0-9]|2[0-4])|CapsLock|NumLock|ScrollLock|PrintScreen|Pause|ContextMenu|AltGraph|Audio\w+|Media\w+)$/;
+
+/**
+ * Numpad keys that write their digit or `.` with Shift, and move or erase without it. They always
+ * wait for a read: a Shift left down by an earlier call that failed mid-press (`Shift+NoSuchKey`)
+ * is still held when the next call presses one alone.
+ */
+const NUMPAD_TEXT = /^Numpad([0-9]|Decimal)$/;
+
+/** A key string split as the engine splits it (`Keyboard.press`): `Control++` is Control and `+`. */
+function keyTokens(key: string): string[] {
+  const tokens: string[] = [];
+  let building = "";
+  for (const char of key) {
+    if (char === "+" && building) {
+      tokens.push(building);
+      building = "";
+    } else building += char;
+  }
+  tokens.push(building);
+  return tokens;
+}
+
+/**
+ * Whether a key string may write text into the focused field (`browser_press_key`,
+ * `browser_keydown`). The engine holds each key of the string down in turn, resolving a side's
+ * name (`ShiftLeft`) to its modifier, and a key writes its text unless a modifier other than Shift
+ * is held (`Keyboard._keyDescriptionForString`): `a`, `Space` and `ShiftLeft+a` write,
+ * `ControlLeft+a`, `Shift+Control+a` and `Alt+a` do not, in any order. A Numpad digit or `.` is
+ * taken to write whatever is held (`NUMPAD_TEXT`). Paste writes too: Control or Meta with `v`, and
+ * Shift with `Insert`. A key name that is not known to write nothing is taken to write.
+ */
+export function writesText(key: unknown): boolean {
+  if (typeof key !== "string" || !key) return false;
+  const held = new Set<string>();
+  for (const token of keyTokens(key)) {
+    const modifier = MODIFIERS.get(token);
+    if (modifier) {
+      held.add(modifier);
+      continue;
+    }
+    if (NUMPAD_TEXT.test(token)) return true;
+    const shift = held.has("Shift");
+    const paste =
+      ((held.has("Control") || held.has("Meta")) && !held.has("Alt") && /^(v|V|KeyV)$/.test(token)) ||
+      (shift && held.size === 1 && token === "Insert");
+    if (paste) return true;
+    if (![...held].every((m) => m === "Shift")) continue;
+    if (!NO_TEXT.test(token)) return true;
+  }
+  return false;
 }
 
 function typingLocator(page: Page, target: string) {
@@ -272,40 +338,6 @@ async function targetInfo(page: Page, target: string, reads?: TargetReads): Prom
     .catch(() => undefined);
 }
 
-/** The focused element of a frame, through open shadow roots; undefined when the frame has no focus. */
-function focusedInfo(frame: Frame): Promise<FieldInfo | undefined> {
-  return frame.evaluate(() => {
-    if (!document.hasFocus()) return undefined;
-    let el: Element | null = document.activeElement;
-    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
-    if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) return undefined;
-    return {
-      type: ((el as HTMLInputElement).type || "").toLowerCase(),
-      autocomplete: el.getAttribute("autocomplete") ?? "",
-      name: el.getAttribute("name") ?? "",
-      id: el.id,
-    };
-  });
-}
-
-/**
- * The text field that has the focus in one of `page`'s frames, `"none"` when no frame has one, or
- * `"unread"` when none that was read has one and a frame could not be read (its read failed, or it
- * did not answer): the focus may be in that frame.
- */
-export async function focusedField(page: Page): Promise<FieldInfo | "none" | "unread"> {
-  const main = page.mainFrame();
-  let unread = false;
-  for (const frame of page.frames()) {
-    const read = () => focusedInfo(frame).catch(() => "unread" as const);
-    const info =
-      frame === main ? await read() : await unlessSilent(frame as unknown as ProbeFrame, read, "unread" as const);
-    if (info === "unread") unread = true;
-    else if (info) return info;
-  }
-  return unread ? "unread" : "none";
-}
-
 export type CodeWrite = { value: string; masked: string };
 
 /** Project this write before an input handler can consume and clear the code. */
@@ -336,6 +368,13 @@ function codeBoxes(
   return boxes;
 }
 
+/**
+ * The `browser_fill_form` field types upstream fills with text (`locator.fill`). A checkbox or a
+ * radio is checked, and a combobox picks an option of a `<select>` (Playwright's `selectOption`
+ * refuses any other element): neither types text.
+ */
+const TEXT_FIELD_TYPES: ReadonlySet<string> = new Set(["textbox", "slider"]);
+
 /** The stock tools that type text, and the arguments that say where. */
 export const TYPING_TOOLS: ReadonlySet<string> = new Set([
   "browser_type",
@@ -345,89 +384,281 @@ export const TYPING_TOOLS: ReadonlySet<string> = new Set([
   "browser_keydown",
 ]);
 
+/** The focused element of a document, through open shadow roots, when the document has the focus. */
+function deepFocus(): Element | null {
+  if (!document.hasFocus()) return null;
+  let el: Element | null = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return el;
+}
+
+/**
+ * Where a frame's focus is: a text field, `"frame"` when it is on a frame element (the keys go into
+ * that frame), or `"none"`.
+ */
+function focusIn(frame: Frame): Promise<FieldInfo | "frame" | "none"> {
+  return frame.evaluate(() => {
+    if (!document.hasFocus()) return "none" as const;
+    let el: Element | null = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    if (el && (el.tagName === "IFRAME" || el.tagName === "FRAME")) return "frame" as const;
+    if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) return "none" as const;
+    return {
+      type: ((el as HTMLInputElement).type || "").toLowerCase(),
+      autocomplete: el.getAttribute("autocomplete") ?? "",
+      name: el.getAttribute("name") ?? "",
+      id: el.id,
+    };
+  });
+}
+
+/** A read of the focus chain that has to start again from the main frame (`keysGoTo`). */
+class FocusMoved extends Error {}
+
+/**
+ * The frame whose element has the focus in `frame`, or null for a frame element that has no
+ * document. Throws `FocusMoved` when the focus is no longer on a frame element: it moved since
+ * `focusIn` read it.
+ */
+async function focusedChild(frame: Frame): Promise<Frame | null> {
+  const handle = await frame.evaluateHandle(deepFocus);
+  try {
+    const child = await handle.asElement()?.contentFrame();
+    if (child) return child;
+    const onFrame = await handle.evaluate((el) => !!el && (el.tagName === "IFRAME" || el.tagName === "FRAME"));
+    if (!onFrame) throw new FocusMoved();
+    return null;
+  } finally {
+    void handle.dispose().catch(() => {});
+  }
+}
+
+/**
+ * Where the keys of a key press that writes text go: the focused text field and its frame, `"none"`
+ * when the read confirms that no text field has the focus, or why it could not be read. It follows
+ * the focus from the main frame down, one focused frame at a time, and reads no other frame. A
+ * frame on the way that does not answer, or that has no document, stops the call. Once the field is
+ * read, each frame above it is read again: when the focus moved meanwhile, or a navigation cut a
+ * read, the walk starts again from the main frame, within the action's time.
+ */
+async function keysGoTo(
+  page: Page,
+  by: Deadline,
+): Promise<{ frame: Frame; info: FieldInfo } | "none" | { unread: string }> {
+  const late = { unread: notAnswered(by) };
+  const silent = { unread: "the frame that has the focus did not answer" };
+  const timely = async <T>(work: Promise<T>): Promise<T> => {
+    const got = await within(work, by.until);
+    if (got === "late") throw late;
+    return got;
+  };
+  // A child frame that does not answer is not waited for: its read would wait with it for good.
+  const ask = <T>(frame: Frame, read: () => Promise<T>): Promise<T> =>
+    frame === page.mainFrame()
+      ? timely(read())
+      : timely(
+          unlessSilent<T | "silent">(frame as unknown as ProbeFrame, read, "silent").then((got) => {
+            if (got === "silent") throw silent;
+            return got;
+          }),
+        );
+  for (;;) {
+    if (Date.now() >= by.until) return late;
+    try {
+      const above: [Frame, Frame][] = [];
+      let frame = page.mainFrame();
+      let at = await ask(frame, () => focusIn(frame));
+      while (at === "frame") {
+        const parent = frame;
+        const child = await ask(parent, () => focusedChild(parent));
+        if (!child) return { unread: "the frame that has the focus has no document" };
+        above.push([parent, child]);
+        frame = child;
+        at = await ask(frame, () => focusIn(child));
+      }
+      // The focus did not move between the reads: each frame above still has its child focused.
+      for (const [parent, child] of above)
+        if ((await ask(parent, () => focusedChild(parent))) !== child) throw new FocusMoved();
+      return at === "none" ? "none" : { frame, info: at };
+    } catch (error) {
+      if (error === late || error === silent) return error as { unread: string };
+      if (error instanceof FocusMoved) continue;
+      if (page.isClosed()) return { unread: "its page closed" };
+      if (cutByNavigation(error)) continue;
+      return { unread: firstLine(error).replace(/^[\w.$]+: /, "") };
+    }
+  }
+}
+
+/**
+ * The text field the keys of a key press go to, `"none"` when no text field has the focus, or
+ * `"unread"` when the focus chain could not be read in time (`keysGoTo`, the same bounded walk):
+ * the flow recorder's read, within the call's deadline.
+ */
+export async function focusedField(page: Page, by: Deadline): Promise<FieldInfo | "none" | "unread"> {
+  const to = await keysGoTo(page, by);
+  if (to === "none") return "none";
+  return "unread" in to ? "unread" : to.info;
+}
+
 /**
  * The field kind that blocks a typing call, or undefined. When given, `onCode` collects values
  * going into one-time code fields and the check continues to look for password fields. `reads`
- * shares each field's read with the call's other checks (`target-read.ts`).
+ * shares each field's read with the call's other checks (`target-read.ts`). Every field the call
+ * names is looked for within the call's times (`by`), as the action would wait for it: one not
+ * there is the action's own error, and one that cannot be read in time blocks the call (`unread`),
+ * as it could take a password or a code. So does a read of a code field's boxes that fails.
  */
 export async function typesIntoSensitive(
   page: Page,
   tool: string,
   args: Record<string, unknown>,
+  by: Deadline,
   onCode?: (write: CodeWrite) => void,
   reads?: TargetReads,
-): Promise<"password" | "one-time code" | undefined> {
+): Promise<"password" | "one-time code" | { unread: string } | { error: string } | undefined> {
   const passwordNamed = (info: FieldInfo) => [info.name, info.id].some((name) => nameKind(name) === "password");
   const check = async (
     info: FieldInfo | undefined,
     value: string,
-    readBoxes: () => Promise<PageField[] | undefined>,
-  ) => {
+    readBoxes: () => Promise<PageField[] | undefined | { unread: string }>,
+  ): Promise<"password" | "one-time code" | { unread: string } | undefined> => {
     const kind = info && fieldKind(info);
     if (kind !== "one-time code" || !onCode || !info) return sensitiveKind(kind) ? kind : undefined;
     if (passwordNamed(info)) return "password";
-    const parts = (await readBoxes())
+    const boxes = await readBoxes();
+    if (boxes && "unread" in boxes) return boxes;
+    const parts = boxes
       ?.filter((box) => fieldKind(box) === "one-time code" && !passwordNamed(box))
       .map((box) => box.value);
     const masked = parts ? (parts.every(Boolean) ? parts.join("") : "") : value;
     onCode({ value, masked });
     return undefined;
   };
-  const targets: [string, string][] = [];
+  // Each element the call writes to, and the text it types there (none for a box it checks or an
+  // option it picks): every one is judged before anything is written, the text ones checked too.
+  const targets: { target: string; text?: string }[] = [];
   if (tool === "browser_type") {
     if (typeof args.target === "string" && typeof args.text === "string" && args.text)
-      targets.push([args.target, args.text]);
+      targets.push({ target: args.target, text: args.text });
   } else if (tool === "browser_fill_form") {
     if (Array.isArray(args.fields))
-      for (const f of args.fields as { target?: unknown; value?: unknown; type?: unknown }[])
-        if (f.type === "textbox" && typeof f.target === "string" && typeof f.value === "string" && f.value)
-          targets.push([f.target, f.value]);
+      for (const f of args.fields as { target?: unknown; value?: unknown; type?: unknown }[]) {
+        if (typeof f.target !== "string") continue;
+        if (!TEXT_FIELD_TYPES.has(f.type as string)) targets.push({ target: f.target });
+        // A text field emptied with "" gets no text.
+        else if (typeof f.value === "string" && f.value) targets.push({ target: f.target, text: f.value });
+      }
   } else if (
-    tool === "browser_press_sequentially" ? typeof args.text === "string" && args.text : typesCharacter(args.key)
+    tool === "browser_press_sequentially" ? typeof args.text === "string" && args.text : writesText(args.key)
   ) {
-    const main = page.mainFrame();
-    for (const frame of page.frames()) {
-      const read = () => focusedInfo(frame).catch(() => undefined);
-      const info = frame === main ? await read() : await unlessSilent(frame as unknown as ProbeFrame, read, undefined);
-      const value = (tool === "browser_press_sequentially" ? args.text : args.key) as string;
-      const input = tool === "browser_press_sequentially" ? value : (value.split("+").at(-1) ?? "");
-      const boxes = () => frame.evaluate(codeBoxes, input).catch(() => undefined);
-      const blocked = await check(info, value, () =>
-        frame === main ? boxes() : unlessSilent(frame as unknown as ProbeFrame, boxes, undefined),
-      );
-      if (blocked) return blocked;
-    }
-    return undefined;
+    const value = (tool === "browser_press_sequentially" ? args.text : args.key) as string;
+    // Tab moves the focus as the keys are held, so a key after it writes into a field read too
+    // early: the check reads the field before the call, and refuses the two together.
+    if (tool !== "browser_press_sequentially" && keyTokens(value).includes("Tab"))
+      return {
+        error: `${tool} was not run: "${value}" moves the focus with Tab and writes text in one press, and the field the text goes to cannot be read before it. Press them in two calls: the Tab first, then the keys that write. Nothing was pressed.`,
+      };
+    const last = keyTokens(value).at(-1) ?? "";
+    const input = tool === "browser_press_sequentially" ? value : last === "Space" ? " " : last;
+    // The field the keys go to, read within the action's time: a read that fails is not a field
+    // found harmless.
+    const to = await keysGoTo(page, by);
+    if (to === "none") return undefined;
+    if ("unread" in to) return to;
+    const { frame } = to;
+    const boxes = async () => {
+      const read = (): Promise<PageField[] | undefined | "silent"> => frame.evaluate(codeBoxes, input);
+      const asked = frame === page.mainFrame() ? read() : unlessSilent(frame as unknown as ProbeFrame, read, "silent");
+      const got = await within(asked, by.until).catch((error: unknown) => ({ unread: firstLine(error) }));
+      if (got === "late") return { unread: notAnswered(by) };
+      return got === "silent" ? { unread: "the frame that has the focus did not answer" } : got;
+    };
+    return await check(to.info, value, boxes);
   }
-  const batch =
-    onCode && targets.length > 1
-      ? await Promise.all(
-          targets.map(async ([target, value]) => {
-            const handle = await typingLocator(page, target)
-              .elementHandle({ timeout: 2_000 })
-              .catch(() => undefined);
-            return { value, handle, frame: await handle?.ownerFrame().catch(() => null) };
-          }),
-        )
-      : [];
+  // Every field is looked for from the call's start: each has the same time to show, not its own.
+  const shared = reads ?? new TargetReads();
+  const judged = await Promise.all(targets.map(({ target }) => shared.judge(page, target, false, by)));
+  const texts: { target: string; value: string; info: FieldInfo }[] = [];
+  for (const [index, one] of judged.entries()) {
+    // A field that is not there, or that the page does not let be read: nothing is written.
+    if (!("read" in one)) return one;
+    const { target, text } = targets[index]!;
+    if (text === undefined) continue;
+    const read = one.read.info;
+    if (!read) return { unread: "the page did not let it be read" };
+    texts.push({
+      target,
+      value: text,
+      info: { type: read.type, autocomplete: read.autocomplete, name: read.name, id: read.id },
+    });
+  }
+  const unanswered = { unread: notAnswered(by) };
+  const failed = (error: unknown) => ({ unread: firstLine(error) });
+  const until = () => Math.max(1, by.until - Date.now());
+  // The fields of a form in one frame, so the boxes of one code read the values the call writes.
+  const codes = onCode && texts.length > 1 && texts.some(({ info }) => fieldKind(info) === "one-time code");
+  const batch: { value: string; handle?: ElementHandle<Element>; frame?: Frame }[] = codes
+    ? await Promise.all(
+        texts.map(async ({ target, value }) => {
+          const asked = typingLocator(page, target).elementHandle({ timeout: until() });
+          const handle = await within(asked, by.until).catch(failed);
+          // One that comes too late is let go.
+          if (handle === "late")
+            void asked.then(
+              (late) => late.dispose(),
+              () => {},
+            );
+          if (handle === "late" || "unread" in handle) return { value };
+          const frame = await within(handle.ownerFrame(), by.until).catch(() => null);
+          return frame && frame !== "late" ? { value, handle, frame } : { value, handle };
+        }),
+      )
+    : [];
   try {
-    for (const [index, [target, value]] of targets.entries()) {
+    for (const [index, { target, value, info }] of texts.entries()) {
       const entry = batch[index];
+      // Without its element and its frame, the boxes of a code could not be read with the values
+      // the call writes into them.
+      if (codes && !(entry?.handle && entry.frame)) return { unread: "the page did not let its fields be read" };
       const writes = batch.flatMap(({ handle, frame, value }) =>
         handle && frame && frame === entry?.frame ? [[handle, value] satisfies [ElementHandle, string]] : [],
       );
-      const boxes = () =>
-        (entry?.handle
-          ? entry.handle.evaluate(codeBoxes, { value, writes })
-          : typingLocator(page, target).evaluate(codeBoxes, { value }, { timeout: 2_000 })
-        ).catch(() => undefined);
-      const blocked = await check(await targetInfo(page, target, reads), value, boxes);
+      const boxes = async () => {
+        const read = await within(
+          entry?.handle
+            ? entry.handle.evaluate(codeBoxes, { value, writes })
+            : typingLocator(page, target).evaluate(codeBoxes, { value }, { timeout: until() }),
+          by.until,
+        ).catch(failed);
+        return read === "late" ? unanswered : read;
+      };
+      const blocked = await check(info, value, boxes);
       if (blocked) return blocked;
     }
     return undefined;
   } finally {
     await Promise.all(batch.map(({ handle }) => handle?.dispose().catch(() => undefined)));
   }
+}
+
+/**
+ * What the agent reads when the field a call types into could not be read (`TargetReads.judge`):
+ * it could take a password or a code, so nothing is typed into it.
+ */
+export function unreadFieldRefusal(tool: string, why: string): string {
+  return `${tool} was not run: the check for password and code fields could not read the field it types into (${why}), and nothing is typed into a field it has not checked. Nothing was typed. Look at the page with browser_snapshot, then type again once it answers.`;
+}
+
+/** Whether a call names an element to act on: a `target`, or one of `browser_fill_form`'s fields. */
+export function namesTarget(args: Record<string, unknown>): boolean {
+  if (typeof args.target === "string") return true;
+  return Array.isArray(args.fields) && args.fields.some((f) => typeof (f as { target?: unknown })?.target === "string");
+}
+
+/** What the agent reads when a check has no page to read the target of its call on: nothing ran. */
+export function noPageRefusal(tool: string): string {
+  return `${tool} was not run: there is no page to check its target on. Open one with browser_navigate or browser_tabs, then call it again.`;
 }
 
 /** The error of a typing call into a sensitive field. */
@@ -452,7 +683,7 @@ export async function secretValues(
       ? [[args.target, args.text]]
       : tool === "browser_fill_form" && Array.isArray(args.fields)
         ? (args.fields as { target?: unknown; value?: unknown; type?: unknown }[])
-            .filter((f) => f.type === "textbox")
+            .filter((f) => TEXT_FIELD_TYPES.has(f.type as string))
             .map((f) => [f.target, f.value])
         : [];
   const out: string[] = [];
