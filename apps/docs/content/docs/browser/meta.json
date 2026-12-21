@@ -26,6 +26,8 @@
     "---Reference---",
     "reference/cli",
     "library",
+    "troubleshooting",
+    "benchmarks",
     "[Environment variables](/docs/reference/environment)",
     "alternatives",
     "---Releases---",
